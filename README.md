@@ -27,7 +27,7 @@ AKShare 市场数据采集程序。每轮采集同花顺行业、概念与个股
 - 本地开发与测试：`pip install -r requirements-dev.txt`；生产镜像只安装 `requirements.txt` 中的运行依赖
 - 配置参考 `.env.example`。本地默认读取被 Git 忽略的 `.env.dev`；`APP_ENV=prod` 选择 `.env.prod`。运行时环境变量覆盖文件配置，文件中的密码不作变量展开
 
-业务配置统一写入对应的 `.env` 文件，无需 `install.sh` 或手动 `source`。已进入 `.venv` 后，安装依赖并运行上述命令即可。
+业务配置统一写入对应的 `.env` 文件，应用启动时自动读取。
 
 | 配置项 | 用途 |
 | --- | --- |
@@ -39,9 +39,36 @@ AKShare 市场数据采集程序。每轮采集同花顺行业、概念与个股
 
 部署层只负责 `APP_ENV=prod` 及 Python 日志无缓冲输出，不重复设置业务配置或数值库线程变量。构建配置不预设代理地址。
 
+## 本地运行
+
+以下命令在已激活 `.venv` 的 `be-data-analysis` 仓库根目录执行。首次配置开发环境时，参考 `.env.example` 在 `.env.dev` 中填写 Redis 连接信息。
+
+使用 `.env.dev` 在本机启动服务，按 `Ctrl+C` 停止。
+
 ```bash
-python -m app collect
-python -m app serve
+python -m app serve --config dev
+```
+
+监听地址和端口由所选配置文件决定。另开终端按实际端口检查服务和 Redis 连通性。以下示例适用于监听本机端口 `8000` 的情况。
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+```
+
+使用 `.env.prod` 在本机启动时，运行以下命令。`QUANT_RESEARCH_POOL` 如已配置，等号右侧直接填写标的列表。
+
+```bash
+python -m app serve --config prod
+```
+
+`--config` 优先于 `APP_ENV`。省略 `--config` 时沿用 `APP_ENV`，默认读取 `.env.dev`。
+
+如果服务监听本机端口 `18801`，另开终端执行 `curl -fsS http://127.0.0.1:18801/health` 检查服务。
+
+开发环境单次采集命令如下。
+
+```bash
+APP_ENV=dev python -m app collect
 ```
 
 `serve` 启动健康接口与内置调度：个股、ETF、市场行情、资金各自独立120秒周期，同任务不重叠、不积压或补跑。AUTO全局最多6个源名额，THS/XQ各3个、SINA/交易所各2个；个股和市场行情各最多三项在途，ETF全表及资金分页按原业务复用。详见[采样调度与并发](docs/runtime/sampling-scheduling.md)。北京时间交易日上午 09:30–11:30、下午 13:00–15:10 每两分钟尝试采集一次。两次市场启动至少120秒；快轮按定点节奏，耗时>=120秒的慢轮完成回收后若仍在交易窗口立即接续；不补历史时段、不重叠，非交易日由交易日历跳过。locked/throttled等快速退出等待下一定点，不忙循环。CLI `collect` 使用 auto，可在采集窗口内主动触发，但仍受 Redis 锁、120 秒最小间隔和源冷却限制。

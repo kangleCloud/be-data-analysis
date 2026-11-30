@@ -18,7 +18,8 @@
 
 - `python3 -m venv .venv && source .venv/bin/activate`：创建并激活虚拟环境。
 - `pip install -r requirements-dev.txt`：安装本地运行与测试依赖；生产镜像与原生部署只安装 `requirements.txt`。
-- 参考`.env.example`配置私有`.env.dev`，应用自动加载；生产使用`APP_ENV=prod`选择私有`.env.prod`。
+- 本机启动服务时，在已激活 `.venv` 的仓库根目录执行。使用 `python -m app serve --config dev` 读取 `.env.dev`，使用 `python -m app serve --config prod` 读取 `.env.prod`。参考 `.env.example` 配置私有文件。
+- 本机启动命令通过 `--config` 选择文件，监听地址、端口和业务配置由应用读取。健康检查地址以启动日志中的实际监听地址和端口为准。省略 `--config` 时沿用 `APP_ENV`，默认 `dev`。
 - `python -m app collect`：执行一轮采集并退出。
 - `python -m app sources --json`：纯静态输出源依赖，不读取配置或访问Redis/源站。
 - `python -m app serve`：启动可选健康接口。

@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import time
 
 LOGGER = logging.getLogger(__name__)
@@ -14,12 +15,15 @@ def main() -> int:
     subparsers.add_parser("calendar-refresh", help="刷新共享交易日历")
     subparsers.add_parser("monitor-sample", help="执行一次个股采样")
     subparsers.add_parser("etf-collect", help="执行一次 ETF 行情采集")
-    subparsers.add_parser("serve", help="启动健康接口与调度")
+    serve = subparsers.add_parser("serve", help="启动健康接口与调度")
+    serve.add_argument("--config", choices=("dev", "prod"), help="选择 .env.dev 或 .env.prod")
     evidence = subparsers.add_parser("quant-import-evidence", help="导入已复核的历史量化证据")
     evidence.add_argument("--file", required=True, help="含真实可见时间和来源的量化证据 JSON 文件")
     sources = subparsers.add_parser("sources", help="只读输出第三方数据源说明，不检测源健康")
     sources.add_argument("--json", action="store_true", help="输出完整静态元数据 JSON")
     args = parser.parse_args()
+    if args.command == "serve" and args.config is not None:
+        os.environ["APP_ENV"] = args.config
     if args.command == "sources":
         from app.providers.catalog import render_sources
         print(render_sources(as_json=args.json))
