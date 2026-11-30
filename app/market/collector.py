@@ -8,7 +8,7 @@ from typing import Any
 from contextlib import closing
 from zoneinfo import ZoneInfo
 
-from app.market.normalize import SourceDataError, normalize_core_indices, normalize_individual_batch, normalize_sectors
+from app.market.normalize import SourceDataError, normalize_core_indices, normalize_individual_aggregate, normalize_sectors
 from app.runtime.resources import SourceResourceError
 from app.runtime.cooldown import remaining, record
 from app.core.logging import log_failure, redis_failure_kind
@@ -31,10 +31,8 @@ SECTOR_NUMBERS = {
     "indexValue", "changePct", "inflow", "outflow", "netAmount", "netFlowRate",
     "leaderChangePct", "leaderPrice",
 }
-MARKET_POINT_FIELDS = {"collectedAt", "inflow", "outflow", "netAmount"}
-MARKET_LATEST_FIELDS = MARKET_POINT_FIELDS | {
-    "riseCount", "fallCount", "flatCount", "stockCount",
-}
+MARKET_COUNT_FIELDS = ("riseCount", "fallCount", "flatCount", "stockCount")
+MARKET_LATEST_FIELDS = {"collectedAt", "inflow", "outflow", *MARKET_COUNT_FIELDS}
 
 
 def _finite(value: Any) -> bool:
@@ -52,19 +50,14 @@ def _reusable_prior(key: str, prior: Any) -> bool:
     if not isinstance(data, dict):
         return False
     if key == "marketFundFlow":
-        latest, series = data.get("latest"), data.get("series")
+        latest = data.get("latest")
         return (
-            data.get("source") == "THS_INDIVIDUAL_AGGREGATE"
+            set(data) == {"source", "latest"} and data["source"] == "THS_INDIVIDUAL_AGGREGATE"
             and isinstance(latest, dict) and set(latest) == MARKET_LATEST_FIELDS
             and isinstance(latest["collectedAt"], str)
-            and all(_finite(latest[field]) for field in MARKET_LATEST_FIELDS - {"collectedAt"})
-            and isinstance(series, list)
-            and all(
-                isinstance(point, dict) and set(point) == MARKET_POINT_FIELDS
-                and isinstance(point["collectedAt"], str)
-                and all(_finite(point[field]) for field in MARKET_POINT_FIELDS - {"collectedAt"})
-                for point in series
-            )
+            and _finite(latest["inflow"]) and _finite(latest["outflow"])
+            and all(type(latest[field]) is int and latest[field] >= 0 for field in MARKET_COUNT_FIELDS)
+            and latest["riseCount"] + latest["fallCount"] + latest["flatCount"] == latest["stockCount"]
         )
     if key == "coreIndices":
         items = data.get("items")
@@ -202,7 +195,6 @@ class MarketCollector:
             ) as results:
                 for key, frame, error, finished_at in results:
                     source = "sina-index" if key == "coreIndices" else "ths"
-                    fund_points = None
                     try:
                         if error:
                             raise error
@@ -211,10 +203,7 @@ class MarketCollector:
                         if key in {"industrySectors", "conceptSectors"}:
                             data = normalize_sectors(frame, "industry" if key == "industrySectors" else "concept")
                         elif key == "marketFundFlow":
-                            data, by_code = normalize_individual_batch(frame, source_finished)
-                            if day is not None:
-                                selected = self._store.enabled_symbols()
-                                fund_points = {symbol: by_code[symbol[2:]] for symbol in selected if symbol[2:] in by_code}
+                            data = normalize_individual_aggregate(frame, source_finished)
                         else:
                             data = normalize_core_indices(frame, source_finished)
                         LOGGER.info("模块 %s 标准化耗时 %.3f 秒", key, clock.monotonic()-normalizing)
@@ -255,13 +244,11 @@ class MarketCollector:
                                            exc.diagnostic() if getattr(exc,"reason",None) and hasattr(exc,"diagnostic") else error_metadata(exc))
                         modules[key] = _fallback(key, old_modules.get(key), timestamp,
                                                  "资金源分页或数值校验失败，保留上次有效数据" if key == "marketFundFlow" and getattr(exc,"reason",None) else "本轮采集失败，展示上次成功数据")
-                        fund_points = None
                     if day is None:
                         modules[key] = undated_module(key, modules[key])
                     # 每个完成模块仅发布一次；尚未完成模块保持原数据/时间。
-                    self._publish(token, collected_time(), {key:modules[key]}, day, fund_points)
+                    self._publish(token, collected_time(), {key: modules[key]})
                     frame = None
-                    fund_points = None
                     if resource_failed:
                         return "resource"
             if throttled == len(self.module_keys):
@@ -281,7 +268,6 @@ class MarketCollector:
 
     def _publish(
         self, token: str | None, timestamp: str, modules: dict[str, Any],
-        trade_date: str | None = None, fund_points: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         if self.mode == "auto" and not self._store.renew(token):
             raise RuntimeError("市场采集锁已失效，拒绝发布快照")
@@ -289,6 +275,6 @@ class MarketCollector:
         self._store.save({
             "schemaVersion": 1, "provider": "akshare",
             "generatedAt": timestamp, "modules": modules,
-        }, trade_date=trade_date, fund_points=fund_points)
+        })
         LOGGER.info("市场发布耗时 %.3f 秒 modules=%s", clock.monotonic()-started,
                     ",".join(modules))

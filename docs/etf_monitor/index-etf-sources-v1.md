@@ -22,8 +22,7 @@ Java 将已启用列表写入 `stock:etf-monitor:v1:enabled`，值为按显示�
 - 快照键 `stock:etf-monitor:v1:snapshot`；状态 ID 键 `stock:etf-monitor:v1:state-id`。
 - 更新频道 `stock:etf-monitor:v1:updates`；消息为 `{ "baseStateId":null, "stateId":"...", "changedSymbols":["SH510050"] }`。快照写入、状态 ID 与通知使用同一 Redis 事务。
 - 价格曲线键 `stock:etf-monitor:v1:price-series:YYYY-MM-DD:SYMBOL`，保留最近两个有采样数据的交易日期。无源时间时，曲线点的 `collectedAt` 仅为采集时间。
-- `items` 包含 `symbol/code/name/market`、`quote`、`priceSeries`、`fundSeries`。`quote.status` 为 `FRESH` 或 `STALE`；失败保留上次有效价格并标记 `STALE`，无历史数据时 `quote:null`。`quote.sourceTime:null`，公开视图的 `closeConfirmed:false`；不可根据 15:00 后的采集时间推断收盘确认。
-- `fundSeries:[]`、`fundFlowStatus:"NO_RELIABLE_SOURCE"` 表示没有可靠的 ETF 资金流数据。不能以份额或基金净值伪造资金流及交易价格。
+- `items` 包含 `symbol/code/name/market`、`quote`、`priceSeries`。`quote.status` 为 `FRESH` 或 `STALE`；失败保留上次有效价格并标记 `STALE`，无历史数据时 `quote:null`。`quote.sourceTime:null`，公开视图的 `closeConfirmed:false`；不可根据 15:00 后的采集时间推断收盘确认。
 
 ETF `quote` 的六项价格指标复用同一次新浪全表采集，随现有快照及事务通知一起发布，不增加逐ETF请求：
 

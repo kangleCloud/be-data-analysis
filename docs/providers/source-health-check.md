@@ -51,7 +51,7 @@ danjuanfunds.com
 | `tool_trade_date_hist_sina()` | `AkShareCalendarSource.dates()` / `normalize_dates()` | `finance.sina.com.cn/realstock/company/klc_td_sh.txt`，GET | `trade_date` 每项有效，上海当年日期非空；缓存范围必须覆盖待判断日期。失败保留旧缓存，旧年不能用于新年，不按工作日填造交易日。 |
 | `stock_fund_flow_industry(symbol="即时")` | `AkShareMarketProvider.sector_fund_flow("industry")` / `normalize_sectors()` | `data.10jqka.com.cn/funds/hyzjl/`，取页数及分页 GET | 必需行业/指数/涨跌幅/流入/流出/净额列；排除无名、重名及全关键值无效行，至少一条有效板块。 |
 | `stock_fund_flow_concept(symbol="即时")` | `sector_fund_flow("concept")` / `normalize_sectors()` | 同域 `/funds/gnzjl/`，分页 GET | 输出列仍叫“行业”，按相同板块规则标准化，不能因列名将概念误判成行业。 |
-| `stock_fund_flow_individual(symbol="即时")` | `market_fund_flow()` / `normalize_individual_batch()` | 同域 `/funds/ggzjl/`，分页 GET | 六位代码、名称有效，涨跌幅/流入/流出必需有效；有效重复行冲突或关键值缺失整批拒绝。全市场与启用个股资金点共用此批次，不加逐股调用。 |
+| `stock_fund_flow_individual(symbol="即时")` | `market_fund_flow()` / `normalize_individual_aggregate()` | 同域 `/funds/ggzjl/`，分页 GET | 六位代码、名称有效，涨跌幅/流入/流出必需有效；有效重复行冲突或关键值缺失整批拒绝。同批生成全市场流入、流出与市场宽度。 |
 | `stock_zh_index_spot_sina()` | `index_spot()` / `normalize_core_indices()` | `vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeStockCountSimple`、`getHQNodeDataSimple`，`node=hs_s` | `sh000001/sz399001/sh000300/sz399006/sh000688` 全部存在、点位>0、重复无冲突；缺任一整个指数模块降级。 |
 | `stock_info_sh_name_code(symbol="主板A股")` | `ExchangeStockProvider.all_a_stocks()` | `query.sse.com.cn/sseQuery/commonQuery.do`，GET，`STOCK_TYPE=1` | 主板组合非空，证券代码/证券简称有效，六位代码。Provider 同步前清 `lru_cache`。 |
 | `stock_info_sh_name_code(symbol="科创板")` | 同上 | 同一路径，`STOCK_TYPE=8` | 科创板组合非空，合并后同代码不能冲突；市场仍为 SH。 |
@@ -72,7 +72,7 @@ danjuanfunds.com
 | `tool_trade_date_hist_sina()` | 新浪finance；当年交易日期列表 | 启动补建、月初00:10、calendar-refresh／jobs calendar | `stock:calendar:v1:trading-days`；不落行情库 | 三屏采集共用同一日历；公开源，总闸无关 |
 | `stock_fund_flow_industry(symbol="即时")` | 同花顺data；行业名称、指数、涨幅、流入/流出/净额元 | 行情通道指数后；collect／jobs market，启动≥120秒 | `stock:market:v1:snapshot.modules.industrySectors`及原更新频道 | 市场总览行业热力图/涨跌Top10/资金Top10复用一批；公开源 |
 | `stock_fund_flow_concept(symbol="即时")` | 同花顺data；同上，概念维度 | 行情通道行业后；collect／jobs market | 同快照`conceptSectors` | 市场总览概念热力图/涨跌Top10/资金Top10复用一批；公开源 |
-| `stock_fund_flow_individual(symbol="即时")` | 同花顺data；全市场流入/流出/净额、涨跌计数、逐股资金点 | 独立资金通道；collect／jobs market，稳定代码倒序分页 | 同快照`marketFundFlow`＋`stock:monitor:v1:fund-series:{date}:{symbol}`、state-id/原通知同事务 | 总览资金/宽度＋启用≤10股票资金曲线复用全市场一批；Java由模块/日期/点生成AVAILABLE/STALE/NO_DATA/DISABLED；公开源 |
+| `stock_fund_flow_individual(symbol="即时")` | 同花顺data；全市场流入、流出及涨跌计数 | 独立资金通道；collect／jobs market，稳定代码倒序分页 | 市场快照的`marketFundFlow`与市场更新通知同事务 | 市场总览资金及宽度共用一批数据；公开源 |
 | `stock_zh_index_spot_sina()` | 新浪vip；五核心指数价格/涨幅、指数曲线 | 行情通道ETF后；collect／jobs market | 同快照`coreIndices`及模块内曲线 | 总览指数卡及曲线同批；公开源 |
 | `stock_info_sh_name_code(symbol="主板A股")` | SSE query；symbol/code/name/market=SH | Python stock exchange-dictionary按需；Java工作日16:30整体刷新/手动刷新 | 返回→`stock_symbol_dictionary` | 股票字典管理→股票监控选股；与其他3组合串行合并；公开源 |
 | `stock_info_sh_name_code(symbol="科创板")` | SSE query；同上SH，非第二个唯一函数 | 同上 | 同上 | 同上 |
@@ -90,7 +90,7 @@ danjuanfunds.com
 - 同花顺板块纯数值资金按**亿元**转元；同花顺个股纯数值资金为**元**。显式元/万/亿优先。个股有效批次的 `netAmount=流入-流出`，可缺源净额仅用于同一有效子集审计，不得因未审计股票导致误报差额。板块净流率为 `净额/(流入+流出)*100`，涨跌幅与仓位占比均为百分数。
 - 同花顺没有可靠源日期/逐条源时间；`tradeDate` 来自日历，`collectedAt/lastSuccessAt` 是采集时刻。新浪指数也无可靠逐条源时间，不用采集时刻证明源实时或已收盘。
 - 雪球个股有真实源时间；固定版 AKShare 将毫秒时间戳转成无时区字符串，Provider 设置上海时区。价格元、成交额/市值元，价格曲线按源时间写入。同日源时间须**严格晚于15:00**才可确认收盘；15:00整、采集完成时间或历史数据都不能替代该条件。
-- 新浪 ETF 价格是**交易价而非净值**，`sourceTime=null`，完成采集时间不代表收盘确认。当前没有可靠 ETF 资金流，`fundSeries=[]`、`fundFlowStatus=NO_RELIABLE_SOURCE`，不得填造资金流。
+- 新浪 ETF 价格是**交易价而非净值**，`sourceTime=null`，完成采集时间不代表收盘确认。
 - 同花顺 ETF 成立日期≠上市日期、基金经理≠基金管理人，业绩基准不用于推导跟踪指数。雪球/蛋卷资产配置是资产类别占比，不是成分股持仓；`requestedReportPeriod` 只是请求期，不能当作真实披露日期。
 - 新浪/同花顺/交易所源不需要本服务的雪球 Token。雪球个股和 ETF 资产配置须先确认 `STOCK_MONITOR_XQ_ENABLED=true` 且 `XUEQIU_TOKEN` 已配置；总闸默认关闭。手动验证也遵守授权前提，日志只写“已配置/未配置”，不得打印 Token、Cookie、密码或原始响应。
 
@@ -119,9 +119,9 @@ HTTP 连接上限5秒、读取默认15秒，由 `SOURCE_TIMEOUT_SECONDS` 控制�
 - 全局`slot:global:{0..5}`最多6，THS/XQ组`slot:{ths|xq}:{0..2}`最多3，SINA/交易所组`slot:{sina|sse|szse|bse}:{0,1}`最多2，XQ含蛋卷。源进程回收后按令牌释放；子进程仅请求源/控制键，并转records释放DataFrame；服务父进程不导入AKShare/pandas。Session.send补丁仅在spawn源进程；会话/分页/重定向仍按原HTTP间隔、域名、源超时及冷却规则，仅固定即时资金两页滑动窗口与两条通道各自独占持久Session，其他分页串行；失败不交付部分汇总。
 - 日历由独立calendar入口启动补建/月度循环维护。**资金只读当年合法、覆盖该日的缓存**；缺失/覆盖不足为UNKNOWN，只降级资金模块、不发日历HTTP、不跨占quotes入口、不消费日历AUTO_RETRY_KEY。缓存已覆盖但月刷新到期时，资金仍按有效日期判断，由日历/月度入口刷新。工作日不等同交易日，UNKNOWN/休市不请求业务源。
 - 每个行情模块只发布自身patch，不初始化或降级资金；资金只发布marketFundFlow，不修改指数/行业/概念。WATCH读取最新快照，再MULTI/EXEC合并本次模块；最多3次冲突重试（首次＋3次，共4次），每次重读base/version。冲突耗尽明确失败，保留其他已发布数据；模块各自时间保持真实，快照generatedAt不倒退。版本/市场通知同事务，连续previousSnapshotId链支持原REST全量＋SSE增量/缺口重同步。
-- 同一全市场资金批次生成汇总、宽度及启用≤10股票资金点，不逐股加请求。资金点只随成功发布一次；原monitor_event_lock序列化资金/报价的股票stateId事务。无新点但真实资金结果/日期/诊断变化仍通知当前启用股票；重试时间单独变化不重复发通知，不造点、不将报价/曲线落MySQL。
+- 同一全市场资金批次生成流入、流出和涨跌计数；新结果及状态只发布市场更新通知。个股报价与价格曲线的版本事务继续由股票事件锁协调。
 - 股票资料仍调用原资料源；**只复用市值**：同代码、XQ、FRESH、collectedAt不超过120秒的有限有效值。删除当前报价生产者无法提供industry/listingDate的全缓存资料分支；缺市值补报价仍受同股120秒。Python无独立定期资料轮询；Java上海工作日16:30股票/16:40ETF整体刷新不改，工作日不保证交易。
-- 新浪ETF全表一次取回生成启用交易报价＋`dictionary-source`轻量全量字典，TTL86400，不永久保留原表、不缓存启用子集。AUTO字典优先合法上海当日缓存，否则一次源调用；MANUAL字典强制一次新浪全表源调用；写缓存失败属Redis故障而非源格式/冷却。ETF交易价不换净值；fundFlowStatus=NO_RELIABLE_SOURCE。资产配置状态仍由Java按MySQL报告/总闸生成，Python行情不推测报告状态。
+- 新浪ETF全表一次取回生成启用交易报价＋`dictionary-source`轻量全量字典，TTL86400，不永久保留原表、不缓存启用子集。AUTO字典优先合法上海当日缓存，否则一次源调用；MANUAL字典强制一次新浪全表源调用；写缓存失败属Redis故障而非源格式/冷却。ETF交易价不换净值。资产配置状态仍由Java按MySQL报告/总闸生成，Python行情不推测报告状态。
 - 四个任务保留独立超时/取消及TERM/KILL/reap。源异常退出沿用RESOURCE分类而不触发源冷却，Redis失败独立终止。日志记录init/request/serialization耗时、退出码/信号及取消原因；SIGKILL不能直接认定OOM。
 - 资产配置固定detail.reason=RESOURCE/NO_DATA/DISABLED/SOURCE，忙409、冷却/间隔429、参数422、资源/关闭503、源/无数据502。NO_DATA仅真实空/指定期无有效类别；格式变化/未知错误SOURCE。不扫其他期、不重试。公开路径/schemaVersion/业务键及严格源时间>15:00收盘、15:02/04/06/08/10补收盘、雪球总闸不变。
 - 分包：api路由；runtime跨域工作流/配额/源执行/资源/四任务调度；providers源HTTP/THS分页/catalog；calendar、market、stock_monitor、etf_monitor各归领域。completed支持一至四项候选在途，完整市场优先提交资金及三项行情，其他资料/字典批次保持串行，不新增通用调度框架，没有legacy别名或新jobId。Python没有HTML渲染点，JSON/SSE保持结构化原文，不做所有字符串Filter/全局escape；实际展示和HTTP/HTTPS外链由渲染端防护，业务库不存转义文本。
@@ -235,7 +235,7 @@ print(json.dumps(record, ensure_ascii=False))
 | `/stock/dictionary/refresh` | `/internal/stock-monitor/v1/exchange-dictionary` | Java持久化股票字典，可能同步缓存。 |
 | `/stock/profiles/refresh` | `/internal/stock-monitor/v1/profiles` | Java持久化资料；Python会写Redis锁并检查共享冷却，必要时额外请求报价。 |
 | `/calendar/refresh` | `/internal/jobs/v1/calendar/refresh` | Redis当年日历、刷新锁与限频；任务等待上限60秒。 |
-| `/market/refresh` | `/internal/jobs/v1/market/refresh` | Redis市场快照、启用个股资金点、锁/限频/冷却及更新通知；1380秒。 |
+| `/market/refresh` | `/internal/jobs/v1/market/refresh` | Redis市场快照、锁/限频/冷却及市场更新通知；1380秒。 |
 | `/stock/quotes/refresh` | `/internal/jobs/v1/monitor/refresh` | Redis报价/曲线/状态及通知；受雪球闸；300秒。 |
 | `/etf/dictionary/refresh` | `/internal/etf-monitor/v1/dictionary` | Python返回字典数据包，Java完成持久化；Java等待60秒。 |
 | `/etf/profiles/refresh` | `/internal/etf-monitor/v1/profiles` | 同花顺资料返回包，Python写独立锁和30分钟TTL，Java持久化；Java等待210秒。 |

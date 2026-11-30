@@ -2,7 +2,6 @@
 
 import math
 import re
-import logging
 from collections import Counter
 from typing import Any
 
@@ -21,8 +20,6 @@ class SourceDataError(ValueError):
         return (f"reason={self.reason} fields={','.join(self.fields) or '-'} "
                 f"code={self.code or '-'} badRows={self.bad_rows}")
 
-
-LOGGER = logging.getLogger(__name__)
 
 
 def _rows(frame: Any) -> list[dict[str, Any]]:
@@ -123,14 +120,11 @@ def normalize_sectors(frame: Any, sector_type: str) -> dict[str, Any]:
     return {"source": "THS", "period": "INTRADAY", "items": items}
 
 
-def normalize_individual_batch(
-    frame: Any, collected_at: str,
-) -> tuple[dict[str, Any], dict[str, dict[str, float]]]:
-    """从同一批去重股票构造市场汇总与个股资金点。"""
+def normalize_individual_aggregate(frame: Any, collected_at: str) -> dict[str, Any]:
+    """按有效去重股票汇总全市场资金及宽度。"""
     rows = _rows(frame)
     _require(rows, "股票代码", "股票简称", "涨跌幅", "流入资金", "流出资金")
     stocks: dict[str, tuple[str, tuple[float, float, float]]] = {}
-    audit: dict[str, float | None] = {}
     invalid: list[tuple[str, tuple[str, ...]]] = []
     conflicts: list[str] = []
     for row in rows:
@@ -151,7 +145,6 @@ def normalize_individual_batch(
         change = _number(row["涨跌幅"])
         inflow = _money(row["流入资金"], numeric_factor=1.0)
         outflow = _money(row["流出资金"], numeric_factor=1.0)
-        source_net = _money(row.get("净额"), numeric_factor=1.0)
         missing = tuple(field for field, value in zip(
             ("涨跌幅", "流入资金", "流出资金"), (change, inflow, outflow),
         ) if value is None)
@@ -162,11 +155,6 @@ def normalize_individual_batch(
         if code in stocks and stocks[code] != (name, values):
             conflicts.append(code)
             continue
-        if code in audit and audit[code] != source_net:
-            # 相同有效资金行的源净额不一致时放弃该代码审计，不影响实算资金。
-            audit[code] = None
-        elif code not in audit:
-            audit[code] = source_net
         stocks[code] = (name, values)
     if invalid:
         raise SourceDataError("个股资金行缺少必要数值，拒绝部分汇总", reason="INVALID_VALUES",
@@ -181,27 +169,16 @@ def normalize_individual_batch(
     values = [entry[1] for entry in stocks.values()]
     inflow_total = sum(row[1] for row in values)
     outflow_total = sum(row[2] for row in values)
-    net_total = inflow_total - outflow_total
     overflowing = tuple(field for field, amount in zip(
-        ("流入资金", "流出资金", "净额"), (inflow_total, outflow_total, net_total)
+        ("流入资金", "流出资金"), (inflow_total, outflow_total)
     ) if not math.isfinite(amount))
     if overflowing:
         raise SourceDataError("市场汇总金额超出有限数值范围", reason="AGGREGATE_OVERFLOW",
                               fields=overflowing, bad_rows=len(stocks))
-    audited = [code for code, source_net in audit.items() if source_net is not None]
-    source_net_total = sum(audit[code] for code in audited)
-    audited_net = sum(stocks[code][1][1] - stocks[code][1][2] for code in audited)
-    if audited and not math.isclose(source_net_total, audited_net, rel_tol=0,
-                                    abs_tol=max(1.0, len(audited))):
-        LOGGER.info(
-            "同花顺个股源净额与流入减流出存在差异：样本数 %d，差额 %.2f 元",
-            len(audited), source_net_total - audited_net,
-        )
     latest = {
         "collectedAt": collected_at,
         "inflow": inflow_total,
         "outflow": outflow_total,
-        "netAmount": net_total,
         "riseCount": sum(row[0] > 0 for row in values),
         "fallCount": sum(row[0] < 0 for row in values),
         "flatCount": sum(row[0] == 0 for row in values),
@@ -209,20 +186,7 @@ def normalize_individual_batch(
     }
     if latest["riseCount"] + latest["fallCount"] + latest["flatCount"] != latest["stockCount"]:
         raise SourceDataError("个股涨跌样本计数不一致")
-    point = {field: latest[field] for field in ("collectedAt", "inflow", "outflow", "netAmount")}
-    by_code = {
-        code: {"collectedAt": collected_at, "inflow": value[1],
-               "outflow": value[2], "netAmount": value[1] - value[2]}
-        for code, (_name, value) in stocks.items()
-    }
-    return {
-        "source": "THS_INDIVIDUAL_AGGREGATE", "latest": latest,
-        "series": [point], "reconciledFromLegacy": False,
-    }, by_code
-
-
-def normalize_individual_aggregate(frame: Any, collected_at: str) -> dict[str, Any]:
-    return normalize_individual_batch(frame, collected_at)[0]
+    return {"source": "THS_INDIVIDUAL_AGGREGATE", "latest": latest}
 
 
 CORE_INDICES = {

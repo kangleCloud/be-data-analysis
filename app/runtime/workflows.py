@@ -90,6 +90,6 @@ def run_quotes(settings: Settings, client: Any, *, cancel=None) -> str:
 
 
 def run_funds(settings: Settings,client: Any,*,cancel=None) -> str:
-    """资金通道仅调用即时全市场榜，同批生成汇总/宽度/启用股票资金点。"""
+    """资金通道仅调用即时全市场榜，同批生成大盘流入、流出和市场宽度。"""
     with collection_entry(client,cancel,lane='funds') as acquired:
         return _market(settings,client,datetime.now(SHANGHAI),'funds') if acquired else 'locked'

@@ -9,15 +9,11 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
-from app.stock_monitor.events import monitor_event_lock
 from app.runtime.cooldown import remaining
 from app.core.logging import log_failure
 
 SNAPSHOT_KEY = "stock:market:v1:snapshot"
 UPDATES_CHANNEL = "stock:market:v1:updates"
-FUND_SERIES_PREFIX = "stock:monitor:v1:fund-series:"
-FUND_DATES_KEY = "stock:monitor:v1:fund-series:dates"
-FUND_SYMBOLS_PREFIX = "stock:monitor:v1:fund-series:symbols:"
 LOCK_KEY = "stock:market:v1:lock"
 MIN_INTERVAL_KEY = "stock:market:v1:min-interval"
 COOLDOWN_KEY_PREFIX = "stock:market:v1:cooldown:"
@@ -50,23 +46,13 @@ class SnapshotStore(Protocol):
 
     def load(self) -> dict[str, Any] | None: ...
 
-    def save(self, snapshot: dict[str, Any], *, trade_date: str | None = None,
-             fund_points: dict[str, dict[str, Any]] | None = None) -> None: ...
-
-    def enabled_symbols(self) -> list[str]: ...
+    def save(self, snapshot: dict[str, Any]) -> None: ...
 
     def reserve_slot(self, at: datetime) -> bool: ...
 
     def cooldown_active(self, source: str) -> bool: ...
 
     def cooldown_remaining(self, source: str) -> int: ...
-
-
-def _fund_state(module):
-    if not isinstance(module,dict):
-        return None
-    # 仅重试时刻变化不改变资金状态，不重复唤醒；真实结果/日期/诊断变化则通知。
-    return tuple(module.get(key) for key in ('status','tradeDate','lastSuccessAt','message'))
 
 
 def reusable_module(key, module):
@@ -77,16 +63,13 @@ def reusable_module(key, module):
 def undated_module(key, module):
     """没有可靠交易日期的刷新只提供快照；旧降级数据也不能带日内曲线。"""
     data = module.get("data")
-    if isinstance(data, dict):
-        if key == "marketFundFlow":
-            data = {**data, "series": []}
-        elif key == "coreIndices":
-            data = {**data, "items": [{**item, "series": []} for item in data.get("items", [])]}
+    if key == "coreIndices" and isinstance(data, dict):
+        data = {**data, "items": [{**item, "series": []} for item in data.get("items", [])]}
     return {**module, "tradeDate": None, "data": data}
 
 
 def merge_series(key, old, incoming):
-    if not isinstance(old, dict) or not isinstance(incoming, dict):
+    if key != "coreIndices" or not isinstance(old, dict) or not isinstance(incoming, dict):
         return incoming
     def points(previous, current):
         merged = {point["collectedAt"]: point for point in previous}
@@ -94,17 +77,15 @@ def merge_series(key, old, incoming):
         return sorted(merged.values(), key=lambda point: point["collectedAt"])
     if old.get("source") != incoming.get("source"):
         return incoming
-    if key == "marketFundFlow":
-        series = points(old.get("series", []), incoming.get("series", []))
-        return {**incoming, "series": [{**point, "netAmount": point["inflow"] - point["outflow"]} for point in series]}
-    if key == "coreIndices":
-        prior = {item["code"]: item for item in old.get("items", [])}
-        return {**incoming, "items": [{**item, "series": points(prior.get(item["code"], {}).get("series", []), item.get("series", []))} for item in incoming.get("items", [])]}
-    return incoming
+    prior = {item["code"]: item for item in old.get("items", [])}
+    return {**incoming, "items": [
+        {**item, "series": points(prior.get(item["code"], {}).get("series", []), item.get("series", []))}
+        for item in incoming.get("items", [])
+    ]}
 
 
 class RedisSnapshotStore:
-    """以 Redis 事务发布快照、资金点和通知；保留旧成功数据供降级。"""
+    """以 Redis 事务发布快照和通知；保留上次成功数据供降级。"""
 
     def __init__(self, client: Any, lock_seconds: int, *, lane: str = "market") -> None:
         self._client = client
@@ -180,25 +161,13 @@ class RedisSnapshotStore:
             raise ValueError("Redis 快照版本不受支持")
         return snapshot
 
-    def enabled_symbols(self) -> list[str]:
-        from app.stock_monitor.service import MonitorStore
-
-        return [stock["symbol"] for stock in MonitorStore(self._client).enabled()]
-
-    def save(self, snapshot: dict[str, Any], *, trade_date: str | None = None,
-             fund_points: dict[str, dict[str, Any]] | None = None) -> None:
-        if fund_points or 'marketFundFlow' in (snapshot.get('modules') or {}):
-            with monitor_event_lock(self._client):
-                self._save_with_retry(snapshot,trade_date,fund_points)
-        else:
-            self._save_with_retry(snapshot,trade_date,fund_points)
-
-    def _save_with_retry(self,snapshot,trade_date,fund_points):
+    def save(self, snapshot: dict[str, Any]) -> None:
+        """在 WATCH 冲突时重读并重试合并。"""
         for attempt in range(4):
             pipe = self._client.pipeline(transaction=True)
             try:
                 pipe.watch(SNAPSHOT_KEY)
-                self._save_transaction(pipe,snapshot,trade_date=trade_date,fund_points=fund_points)
+                self._save_transaction(pipe, snapshot)
                 return
             except redis.WatchError:
                 LOGGER.info('市场快照冲突，重新合并 attempt=%d/4',attempt+1)
@@ -206,14 +175,13 @@ class RedisSnapshotStore:
                 pipe.reset()
         raise RuntimeError('市场快照并发冲突重试3次后仍失败')
 
-    def _save_transaction(self, pipe, snapshot: dict[str, Any], *, trade_date: str | None = None,
-                          fund_points: dict[str, dict[str, Any]] | None = None) -> None:
-        """WATCH读取最新快照，合并本次模块；资金点与两类通知仍同事务。"""
+    def _save_transaction(self, pipe, snapshot: dict[str, Any]) -> None:
+        """在事务内写入合并后的快照和通知。"""
         if snapshot.get("schemaVersion") != 1 or not isinstance(
             snapshot.get("generatedAt"), str
         ):
             raise ValueError("Redis 快照字段无效")
-        previous_raw = self._client.get(SNAPSHOT_KEY)
+        previous_raw = pipe.get(SNAPSHOT_KEY)
         previous = json.loads(previous_raw) if previous_raw else {}
         if not isinstance(previous, dict):
             raise ValueError("Redis 旧快照格式无效")
@@ -258,52 +226,6 @@ class RedisSnapshotStore:
             "previousSnapshotId": previous_id, "changedModules": changed_modules,
         }, ensure_ascii=False, separators=(",", ":"))
         pipe.multi()
-        if fund_points:
-            if not trade_date:
-                raise ValueError("个股资金点缺少交易日期")
-            old_dates = json.loads(self._client.get(FUND_DATES_KEY) or "[]")
-            if not isinstance(old_dates, list) or not all(isinstance(day, str) for day in old_dates):
-                raise ValueError("个股资金历史日期索引无效")
-            dates = sorted(set(old_dates) | {trade_date})
-            keep_dates, remove_dates = dates[-2:], dates[:-2]
-            symbols_key = f"{FUND_SYMBOLS_PREFIX}{trade_date}"
-            old_symbols = json.loads(self._client.get(symbols_key) or "[]")
-            if not isinstance(old_symbols, list) or not all(isinstance(item, str) for item in old_symbols):
-                raise ValueError("个股资金历史股票索引无效")
-            for symbol, point in fund_points.items():
-                key = f"{FUND_SERIES_PREFIX}{trade_date}:{symbol}"
-                old_points = json.loads(self._client.get(key) or "[]")
-                if not isinstance(old_points, list):
-                    raise ValueError("个股资金曲线格式无效")
-                points = [item for item in old_points if item.get("collectedAt") != point["collectedAt"]]
-                points.append(point)
-                points.sort(key=lambda item: item["collectedAt"])
-                pipe.set(key, json.dumps(points, ensure_ascii=False, allow_nan=False))
-            pipe.set(symbols_key, json.dumps(sorted(set(old_symbols) | set(fund_points))))
-            pipe.set(FUND_DATES_KEY, json.dumps(keep_dates))
-            for day in remove_dates:
-                index_key = f"{FUND_SYMBOLS_PREFIX}{day}"
-                symbols = json.loads(self._client.get(index_key) or "[]")
-                if not isinstance(symbols, list):
-                    raise ValueError("个股资金历史股票索引无效")
-                for symbol in symbols:
-                    pipe.delete(f"{FUND_SERIES_PREFIX}{day}:{symbol}")
-                pipe.delete(index_key)
         pipe.set(SNAPSHOT_KEY, payload)
-        state_changed = _fund_state(old_modules.get('marketFundFlow')) != _fund_state(new_modules.get('marketFundFlow'))
-        changed_symbols = set(fund_points or {})
-        if state_changed:
-            changed_symbols.update(self.enabled_symbols())
-        if changed_symbols:
-            from app.stock_monitor.service import MONITOR_STATE_KEY, MONITOR_UPDATES_CHANNEL
-
-            base_id = self._client.get(MONITOR_STATE_KEY)
-            state_id = uuid4().hex
-            monitor_notice = json.dumps({
-                "baseStateId": base_id, "stateId": state_id,
-                "changedSymbols": sorted(changed_symbols),
-            }, ensure_ascii=False, separators=(",", ":"))
-            pipe.set(MONITOR_STATE_KEY, state_id)
-            pipe.publish(MONITOR_UPDATES_CHANNEL, monitor_notice)
         pipe.publish(UPDATES_CHANNEL, market_notice)
         pipe.execute()

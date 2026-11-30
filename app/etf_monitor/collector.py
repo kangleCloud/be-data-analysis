@@ -114,7 +114,7 @@ class EtfStore:
                                              "priceSeries": old.get("priceSeries", [])}
         if snapshot.get("tradeDate") is None:
             # 窗口外成功及失败降级都只展示快照，保留历史Redis曲线键而不带入响应。
-            current_items = {symbol: {**item, "priceSeries": [], "fundSeries": [],
+            current_items = {symbol: {**item, "priceSeries": [],
                                      "quote": {**item["quote"], "tradeDate": None} if item.get("quote") else None}
                              for symbol, item in current_items.items()}
         snapshot = {**snapshot, "items": list(current_items.values()),
@@ -261,9 +261,7 @@ class EtfCollector:
                     items.append({**old, **entry,
                                   "quote": {**old["quote"], "status": "STALE"}})
                 else:
-                    items.append({**entry, "quote": None, "priceSeries": [],
-                                  "fundSeries": [],
-                                  "fundFlowStatus": "NO_RELIABLE_SOURCE"})
+                    items.append({**entry, "quote": None, "priceSeries": []})
                 continue
             point = {"collectedAt": collected_at, "price": quote["price"]}
             series = [entry for entry in (self.store.series(day, symbol) if day else [])
@@ -277,8 +275,7 @@ class EtfCollector:
                           if key not in {"symbol", "code", "name", "market", "closeConfirmed"}}
                 | {"source": "SINA_ETF", "tradeDate": day,
                    "collectedAt": collected_at, "status": "FRESH"},
-                "priceSeries": series, "fundSeries": [],
-                "fundFlowStatus": "NO_RELIABLE_SOURCE",
+                "priceSeries": series,
             })
         if self.mode == "auto" and self.store.client.get(LOCK_KEY) != token:
             raise SourceControlError("业务任务锁已失效")

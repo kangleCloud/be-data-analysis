@@ -1,4 +1,4 @@
-"""序列化市场资金点与雪球报价的个股状态版本提交。"""
+"""序列化雪球报价与价格曲线的个股状态版本提交。"""
 
 import time
 from contextlib import contextmanager
