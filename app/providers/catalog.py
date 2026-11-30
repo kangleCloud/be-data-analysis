@@ -43,10 +43,60 @@ ETF_BUDGET = {
     "profileCap": "资料单次总预算不超过批次剩余预算，超时先终止再回收，ETF入口内串行",
 }
 
+def _quant_source(name: str, use: str, function: str, method: str, parameters: dict,
+                  endpoints: list[dict], evidence: str) -> dict:
+    return {
+        "id": f"quant-{name}-sina", "uses": [use], "function": function,
+        "parameters": parameters, "provider": f"app.providers.akshare_quant.AkShareQuantProvider.{method}",
+        "endpoints": endpoints, "authorization": PUBLIC_AUTH,
+        "frequency": ["交易日盘后或人工申请，复用新浪执行配额；分钟及成交明细仅按需"],
+        "timeout": {"functionBudgetSeconds": (
+            "至少 180 秒" if method in ("trades", "universe") else "SOURCE_TIMEOUT_SECONDS + 17")},
+        "availability": ["返回非空且日期、时间和数值符合量化标准化规则"],
+        "semantics": [evidence],
+        "entrypoints": ["/internal/quant/v2/jobs"],
+    }
+
+
+_QUANT_DAILY = {"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
+                "path": "/realstock/company/{symbol}/hisdata_klc2/klc_kl.js"}
+_QUANT_EXTRA = (
+    _quant_source("stock-daily", "A 股不复权日线", "stock_zh_a_daily", "history",
+                  {"symbol": "{交易所代码}", "start_date": "{YYYYMMDD}", "end_date": "{YYYYMMDD}", "adjust": ""},
+                  [_QUANT_DAILY, {"method": "GET", "scheme": "https", "domain": "stock.finance.sina.com.cn",
+                   "path": "/stock/api/jsonp.php/var%20KKE_ShareAmount_{symbol}=/StockService.getAmountBySymbol"}],
+                  "只保存原始日线；缺少成交额或换手率时留空"),
+    *(_quant_source(f"stock-{basis}", f"股票 {basis.upper()} 复权因子", "stock_zh_a_daily", "adjustment",
+                    {"symbol": "{交易所代码}", "adjust": f"{basis}-factor"},
+                    [{"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
+                      "path": f"/realstock/company/{{symbol}}/{basis}.js"}],
+                    "独立保存因子，不保存另一份价格序列") for basis in ("qfq", "hfq")),
+    _quant_source("etf-daily", "ETF 不复权日线", "fund_etf_hist_sina", "history",
+                  {"symbol": "{交易所代码}"}, [_QUANT_DAILY], "未经核验的成交额不参与因子评分"),
+    _quant_source("index-daily", "指数基准日线", "stock_zh_index_daily", "history",
+                  {"symbol": "{交易所代码}"}, [{**_QUANT_DAILY, "path": "/realstock/company/{symbol}/hisdata/klc_kl.js"}],
+                  "截取实际返回覆盖，指数仅保存原始价格"),
+    _quant_source("minute", "交易后复盘分钟 K 线", "stock_zh_a_minute", "minute",
+                  {"symbol": "{交易所股票代码}", "period": "{1|5|15|30|60}", "adjust": ""},
+                  [{"method": "GET", "scheme": "https", "domain": "quotes.sina.cn",
+                    "path": "/cn/api/jsonp_v2.php/=/CN_MarketDataService.getKLineData",
+                    "query": {"datalen": "1970"}}], "有限窗口，不表示完整历史"),
+    _quant_source("trades", "交易后复盘日内成交明细", "stock_intraday_sina", "trades",
+                  {"symbol": "{交易所股票代码}", "date": "{YYYYMMDD}"},
+                  [{"method": "GET", "scheme": "https", "domain": "vip.stock.finance.sina.com.cn",
+                    "path": f"/quotes_service/api/json_v2.php/CN_Bill.{operation}"}
+                   for operation in ("GetBillListCount", "GetBillList")], "保留同秒多笔，空结果不表示零成交"),
+    _quant_source("stock-list", "现时 A 股代码发现", "stock_zh_a_spot", "universe", {},
+                  [{"method": "GET", "scheme": "http", "domain": "vip.stock.finance.sina.com.cn",
+                    "path": f"/quotes_service/api/json_v2.php/Market_Center.{operation}"}
+                   for operation in ("getHQNodeStockCount", "getHQNodeData")], "当前名单不证明历史证券状态"),
+)
+
+
 # 每项对应一种函数参数组合；同一函数的不同业务用途放在 uses 中，不重复计数。
 SOURCES: tuple[dict[str, Any], ...] = (
     {
-        "id": "calendar-sina", "uses": ["交易日历缓存"],
+        "id": "calendar-sina", "uses": ["交易日历缓存", "量化交易日历持久化"],
         "function": "tool_trade_date_hist_sina", "parameters": {},
         "provider": "app.calendar.service.AkShareCalendarSource.dates",
         "endpoints": [{"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
@@ -234,7 +284,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
                         "/internal/stock-monitor/v1/profiles"],
     },
     {
-        "id": "etf-sina", "uses": ["ETF 字典", "ETF 交易报价与价格曲线（共用函数及参数）"],
+        "id": "etf-sina", "uses": ["ETF 字典", "ETF 交易报价与价格曲线（共用函数及参数）", "现时 ETF 代码发现"],
         "function": "fund_etf_category_sina", "parameters": {"symbol": "ETF基金"},
         "provider": "app.providers.akshare_etf.AkShareEtfProvider.quotes",
         "endpoints": [{"method": "GET", "scheme": "https", "domain": "vip.stock.finance.sina.com.cn",
@@ -289,6 +339,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
                       "requestedReportPeriod仅为请求报告期，不代表真实披露时间；不补造源披露日"],
         "entrypoints": ["/internal/etf-monitor/v1/asset-allocation"],
     },
+    *_QUANT_EXTRA,
 )
 
 

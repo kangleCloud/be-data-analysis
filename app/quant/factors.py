@@ -11,7 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-FACTOR_VERSION = "1.0.0"
+FACTOR_VERSION = "1.1.0"
 
 
 def _time(value: str) -> datetime:
@@ -50,13 +50,14 @@ def _series(rows: list[dict[str, Any]], cutoff: datetime) -> list[dict[str, Any]
             raise ValueError("行情可见时间早于行情时间")
         close = _number(row.get("close"))
         amount = _number(row.get("amount"))
-        if close is None or close <= 0 or (amount is not None and amount < 0):
+        volume = _number(row.get("volume"))
+        if close is None or close <= 0 or (amount is not None and amount < 0) or (volume is not None and volume < 0):
             raise ValueError("行情价格或成交额无效")
         previous = result.get(stamp.date())
         if previous is not None and previous["time"] == stamp:
             raise ValueError("行情时间重复")
         if previous is None or stamp > previous["time"]:
-            result[stamp.date()] = {"time": stamp, "close": close, "amount": amount}
+            result[stamp.date()] = {"time": stamp, "close": close, "amount": amount, "volume": volume}
     return [result[day] for day in sorted(result)]
 
 
@@ -102,6 +103,9 @@ def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], cutoff
     amounts = [row["amount"] for row in rows[-20:]]
     factors["amount_20d"] = _factor(statistics.fmean(amounts) if len(amounts) == 20 and all(v is not None for v in amounts) else None)
     factors["zero_amount_days_20d"] = _factor(float(sum(v == 0 for v in amounts)) if len(amounts) == 20 and all(v is not None for v in amounts) else None)
+    volumes = [row["volume"] for row in rows[-20:]]
+    factors["zero_volume_days_20d"] = _factor(float(sum(value == 0 for value in volumes))
+                                             if len(volumes) == 20 and all(value is not None for value in volumes) else None)
     return factors
 
 
@@ -128,6 +132,7 @@ def definitions() -> list[dict[str, Any]]:
         add(f"drawdown_{n}d", "close[t]/max(close[t-n+1:t])-1", n)
     add("amount_20d", "mean(amount[t-19:t])", 20)
     add("zero_amount_days_20d", "count(amount[t-19:t]==0)", 20)
+    add("zero_volume_days_20d", "count(volume[t-19:t]==0)", 20)
     return result
 
 
@@ -149,7 +154,7 @@ def _eligible(name: str, factors: dict[str, Any]) -> bool:
     return _value(factors, "return_120d") is not None and _value(factors, "return_120d") > 0
 
 
-def calculate(request: dict[str, Any], *, ranked: bool = True) -> dict[str, Any]:
+def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverified: bool = False) -> dict[str, Any]:
     """截止时间和已验证连续价输入转为因子与同类百分位排名。"""
     if len(request["asOf"]) != 10:
         raise ValueError("仅支持收盘后日线选股")
@@ -195,7 +200,7 @@ def calculate(request: dict[str, Any], *, ranked: bool = True) -> dict[str, Any]
             raise ValueError("ETF 代码无效")
         verified = item.get("qualityVerified") is True and item.get("universeVerified") is True and item.get("securityEligible") is True
         bars = _continuous(_series(item.get("bars", []), cutoff), calendar)
-        factors = _compute(bars, benchmarks.get(item.get("benchmark"), []), cutoff) if verified else {}
+        factors = _compute(bars, benchmarks.get(item.get("benchmark"), []), cutoff) if verified or describe_unverified else {}
         output.append({"symbol": symbol, "assetType": kind, "group": item["group"], "factors": factors,
                        "scores": {}, "quality": "CALLER_ASSERTED" if verified else "UNVERIFIED"})
     if ranked:
@@ -211,7 +216,7 @@ def _score(output: list[dict[str, Any]]) -> None:
     eligible = {}
     for index, item in enumerate(output):
         for name, specs in STRATEGIES.items():
-            eligible[index, name] = _eligible(name, item["factors"])
+            eligible[index, name] = item["quality"] != "UNVERIFIED" and _eligible(name, item["factors"])
             if eligible[index, name]:
                 for factor_name, _, _ in specs:
                     key = (item["assetType"], item["group"], name, factor_name)

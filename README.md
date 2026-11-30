@@ -125,3 +125,5 @@ python -m compileall app
 ```
 
 仓库不提供已删除的tests目录或默认pytest入口。2026-10-14的155项验证使用/tmp中的模拟HTTP、固定DataFrame和fake Redis；本轮未重跑，历史命令见[源验证记录](docs/providers/source-health-check.md)。真实源健康、生产性能和生产部署仍未实测。
+
+量化申请、Python 计算、三年 MySQL 留存与新浪供应覆盖见 [盘后量化工作台](docs/quant/research-workbench.md)。

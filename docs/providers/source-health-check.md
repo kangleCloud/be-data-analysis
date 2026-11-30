@@ -4,7 +4,7 @@
 
 ## 先区分接口说明、源验证和完整刷新
 
-本说明按项目固定 **AKShare 1.20.25** 的安装源码与当前 Provider 核对，包含 **13 个唯一函数、14 种参数调用组合**。上海字典的主板/科创板是同一函数的两个参数组合；ETF 字典和交易报价共用 `fund_etf_category_sina(symbol="ETF基金")`，不重复计数。一次函数调用可能先建会话、取页数或遍历多页，不能按一次 HTTP 请求估算耗时。
+本说明按项目固定 **AKShare 1.20.25** 的安装源码与当前 Provider 核对，本文原有实时监控与现时资料路径包含 **13 个唯一函数、14 种参数调用组合**。新增新浪量化来源的静态检查参见 `python -m app sources --json` 和 [盘后量化工作台](../quant/research-workbench.md)。上海字典的主板/科创板是同一函数的两个参数组合；ETF 字典和交易报价共用 `fund_etf_category_sina(symbol="ETF基金")`，不重复计数。一次函数调用可能先建会话、取页数或遍历多页，不能按一次 HTTP 请求估算耗时。
 
 本轮没有真实请求源站，所有源的验证状态均为 **NOT_CHECKED（未检查）**。静态说明保存在 `app/providers/catalog.py`，不参与业务路由或采集参数选择。查看说明不会读取 `.env.dev/.env.prod`、创建 Redis 客户端、导入 AKShare 或调用源接口：
 

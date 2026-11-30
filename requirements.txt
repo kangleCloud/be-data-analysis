@@ -5,3 +5,4 @@ fastapi
 uvicorn
 pydantic
 python-dotenv>=1,<2
+PyMySQL[rsa]>=1.1,<2

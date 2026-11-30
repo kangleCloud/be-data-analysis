@@ -21,6 +21,13 @@ from app.runtime.scheduler import run_scheduler, TASKS
 from app.calendar.scheduler import run_calendar_scheduler
 from app.api.stock_monitor import create_monitor_router
 from app.api.quant import create_quant_router
+from app.api.quant_jobs import create_quant_jobs_router
+from app.providers.akshare_quant import AkShareQuantProvider
+from app.quant.pool import research_pool
+from app.quant.research import QuantResearch
+from app.quant.store import MySQLStore
+from app.quant.worker import QuantWorker
+from app.runtime.source_execution import SourceExecutor
 
 LOGGER = logging.getLogger(__name__)
 
@@ -31,16 +38,31 @@ def create_app(
     etf_factory: Callable[[], Any] | None = None,
     redis_factory: Callable[[], Any] | None = None,
     job_runner: Callable[..., str] | None = None,
+    quant_store: Any = None,
 ) -> FastAPI:
     configured = settings or get_settings()
+    store = quant_store or (MySQLStore(configured) if configured.quant_mysql_host else None)
+    pool = research_pool(configured.quant_research_pool)
 
     @asynccontextmanager
     async def lifespan(_application: FastAPI):
         tasks = ([asyncio.create_task(run_scheduler(configured, lane=lane)) for lane in TASKS]
                  + [asyncio.create_task(run_calendar_scheduler(configured))]) if scheduler_enabled else []
+        executor = None
+        worker = None
         try:
+            if store is not None and scheduler_enabled:
+                executor = SourceExecutor(configured.redis_url.get_secret_value(), configured.source_timeout_seconds)
+                provider = AkShareQuantProvider(configured.source_timeout_seconds, executor=executor)
+                worker = QuantWorker(configured, store, QuantResearch(store, provider, pool), executor.control.client)
+                worker.start()
             yield
         finally:
+            if worker is not None:
+                worker.stop()
+            if executor is not None:
+                executor.stop()
+                executor.control.client.close()
             for running in tasks:
                 running.cancel()
             for running in tasks:
@@ -74,6 +96,7 @@ def create_app(
         configured, redis_factory=redis_factory, runner=job_runner,
     ))
     application.include_router(create_quant_router(configured))
+    application.include_router(create_quant_jobs_router(configured, store))
 
     @application.get("/health", tags=["系统接口"], summary="服务健康检查")
     def health():

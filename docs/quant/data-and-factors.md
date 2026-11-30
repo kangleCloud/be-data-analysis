@@ -1,6 +1,6 @@
-# 夜间量化研究内部接口
+# 日频计算兼容接口与因子算法
 
-内部路由使用 `X-Internal-Token`，其令牌复用已有个股监控内部令牌。路由只提供收盘后完整日线研究，不处理盘中、分钟线及自动交易。Java 服务负责保存请求、响应与证据版本；Python 不直接写入 MySQL。未执行真实上游数据验证。
+内部路由使用 `X-Internal-Token`，其令牌复用已有个股监控内部令牌。路由只提供收盘后完整日线研究，不处理盘中、分钟线及自动交易。本页描述现有 v1 的请求兼容口径。Python 持久化、任务申请、三年留存和新浪来源见 [盘后量化工作台](research-workbench.md)。
 
 ## 当前证券池
 
@@ -10,9 +10,9 @@
 
 ## 历史日线
 
-`POST /internal/quant/v1/history` 请求字段：`assetType` 为 `STOCK`、`ETF` 或 `INDEX`；股票/ETF 的 `symbol` 为六位代码，指数为小写 `sh`、`sz` 或 `csi` 加六位代码，如 `sh000300`；`frequency` 固定 `daily`；`adjust` 为 `raw`、`qfq` 或 `hfq`，指数只支持 `raw`；`start` 和 `end` 为 `YYYY-MM-DD`。日期不能位于未来，当天日线必须收盘后获取。
+`POST /internal/quant/v1/history` 请求字段：`assetType` 为 `STOCK`、`ETF` 或 `INDEX`；股票/ETF 的 `symbol` 为六位代码，指数为小写 `sh` 或 `sz` 加六位代码，如 `sh000300`；`frequency` 固定 `daily`；`adjust` 为 `raw`、`qfq` 或 `hfq`，ETF 和指数只支持 `raw`；`start` 和 `end` 为 `YYYY-MM-DD`。日期不能位于未来，当天日线必须收盘后获取。
 
-响应包含请求维度、`source`、`sourceFunction`、`requestedAt`、`rows` 和 `quality`，每行 `time`、`open`、`high`、`low`、`close`、`volume`、`amount`。价格数值不能用于直接推断历史当时的数据版本。`requestedAt` 是这次获取时间，不是历史行情当时可见时间；返回 `LIMITED`，需要另外核实历史池、完整性及复权/权益事件。空结果、字段缺失、价格或成交量异常不会伪造成成功数据。
+响应包含请求维度、`source`、`sourceFunction`、`requestedAt`、`rows` 和 `quality`，每行 `time`、`open`、`high`、`low`、`close`、`volume`、`amount`。价格数值不能用于直接推断历史当时的数据版本。`requestedAt` 是这次获取时间，不是历史行情当时可见时间；返回 `LIMITED`，需要另外核实历史池、完整性及复权/权益事件。成交额或换手率缺失时留空。空结果及价格或成交量异常不会伪造成成功数据。
 
 ## 因子与排名
 

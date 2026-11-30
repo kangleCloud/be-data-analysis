@@ -28,6 +28,15 @@ class Settings:
     stock_monitor_internal_token: SecretStr = field(
         default_factory=lambda: SecretStr(""), repr=False
     )
+    quant_mysql_host: str = ""
+    quant_mysql_port: int = 3306
+    quant_mysql_database: str = "quant_research"
+    quant_mysql_user: str = ""
+    quant_mysql_password: SecretStr = field(default_factory=lambda: SecretStr(""), repr=False)
+    quant_research_pool: str = ""
+    quant_deepseek_key: SecretStr = field(default_factory=lambda: SecretStr(""), repr=False)
+    quant_deepseek_model: str = "deepseek-flash"
+
 
 
 def _integer(environ: Mapping[str, str], name: str, default: int) -> int:
@@ -96,6 +105,15 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         stock_monitor_internal_token=SecretStr(
             values.get("STOCK_MONITOR_INTERNAL_TOKEN", "")
         ),
+        quant_mysql_host=values.get("QUANT_MYSQL_HOST", "").strip(),
+        quant_mysql_port=_integer(values, "QUANT_MYSQL_PORT", 3306),
+        quant_mysql_database=values.get("QUANT_MYSQL_DATABASE", "quant_research"),
+        quant_mysql_user=values.get("QUANT_MYSQL_USER", ""),
+        quant_mysql_password=SecretStr(values.get("QUANT_MYSQL_PASSWORD", "")),
+        quant_research_pool=values.get("QUANT_RESEARCH_POOL", ""),
+        quant_deepseek_key=SecretStr(values.get("QUANT_DEEPSEEK_API_KEY", "")),
+        quant_deepseek_model=values.get("QUANT_DEEPSEEK_MODEL", "deepseek-flash"),
+
     )
 
 

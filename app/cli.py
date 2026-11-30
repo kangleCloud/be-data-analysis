@@ -15,6 +15,8 @@ def main() -> int:
     subparsers.add_parser("monitor-sample", help="执行一次个股采样")
     subparsers.add_parser("etf-collect", help="执行一次 ETF 行情采集")
     subparsers.add_parser("serve", help="启动健康接口与调度")
+    evidence = subparsers.add_parser("quant-import-evidence", help="导入已复核的历史量化证据")
+    evidence.add_argument("--file", required=True, help="含真实可见时间和来源的量化证据 JSON 文件")
     sources = subparsers.add_parser("sources", help="只读输出第三方数据源说明，不检测源健康")
     sources.add_argument("--json", action="store_true", help="输出完整静态元数据 JSON")
     args = parser.parse_args()
@@ -31,6 +33,27 @@ def main() -> int:
 
     settings = get_settings()
     configure_logging(settings.service_log_level, args.command)
+
+    if args.command == "quant-import-evidence":
+        import json
+        from datetime import datetime
+        from pathlib import Path
+
+        from app.quant.history import SHANGHAI
+        from app.quant.pool import import_evidence
+        from app.quant.store import MySQLStore
+
+        if not settings.quant_mysql_host:
+            LOGGER.error("量化 MySQL 未配置")
+            return 1
+        try:
+            payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+            count = import_evidence(MySQLStore(settings), payload, datetime.now(SHANGHAI))
+        except Exception as exc:
+            LOGGER.error("量化证据导入失败 type=%s", type(exc).__name__)
+            return 1
+        LOGGER.info("量化证据导入完成 count=%d", count)
+        return 0
 
     if args.command == "serve":
         uvicorn.run(

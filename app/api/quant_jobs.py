@@ -1,0 +1,91 @@
+"""Spring Boot 使用的内部异步量化任务接口。"""
+
+from typing import Annotated, Any
+import hmac
+import logging
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+
+from app.quant.requests import KINDS, SECTIONS, STATUSES, owner_text, parameters_for, uuid_text
+from app.quant.research import supports_replay
+from app.quant.store import ConflictError
+
+LOGGER = logging.getLogger(__name__)
+DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
+
+
+def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
+    """支持 Java 中转的量化任务申请、读取及数据分页。"""
+    router = APIRouter(prefix="/internal/quant/v2/jobs", tags=["量化研究任务"])
+
+    def authorize(token: Annotated[str | None, Header(alias="X-Internal-Token")] = None) -> None:
+        expected = settings.stock_monitor_internal_token.get_secret_value()
+        if not expected:
+            raise HTTPException(503, "内部接口令牌未配置")
+        if token is None or not hmac.compare_digest(token, expected):
+            raise HTTPException(401, "内部接口认证失败")
+        if store is None:
+            raise HTTPException(503, "量化 MySQL 未配置")
+
+    def db(action, *args):
+        try:
+            return action(*args)
+        except ConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except Exception as exc:
+            LOGGER.warning("量化任务存储访问失败 type=%s", type(exc).__name__)
+            raise HTTPException(503, "量化 MySQL 暂不可用") from exc
+
+    def identity(owner: str, job: str | None = None):
+        try:
+            return owner_text(owner), uuid_text(job) if job is not None else None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @router.post("", status_code=202, summary="提交盘后量化任务", dependencies=[Depends(authorize)])
+    def submit(body: dict) -> dict:
+        try:
+            owner = owner_text(body.get("ownerId"))
+            request = uuid_text(body.get("requestId"))
+            kind = body.get("kind")
+            parameters = parameters_for(kind, body.get("parameters"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return db(store.submit, owner, request, kind, parameters)
+
+    @router.get("", summary="查询量化任务列表", dependencies=[Depends(authorize)])
+    def list_jobs(ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
+                  pageSize: Annotated[int, Query(ge=1, le=100)] = 20,
+                  kind: str | None = None, status: str | None = None) -> dict:
+        owner, _ = identity(ownerId)
+        if kind is not None and kind not in KINDS or status is not None and status not in STATUSES:
+            raise HTTPException(422, "任务类型或状态筛选无效")
+        return db(store.list, owner, pageNum, pageSize, kind, status)
+
+    @router.get("/{job_id}", summary="读取量化任务状态及摘要", dependencies=[Depends(authorize)])
+    def detail(job_id: str, ownerId: str) -> dict:
+        owner, job = identity(ownerId, job_id)
+        result = db(store.get, owner, job)
+        if result is None:
+            raise HTTPException(404, "量化任务不存在")
+        if result.get("result") and result["kind"] in ("RESEARCH", "BACKTEST"):
+            ids = db(store.evidence_ids, owner, job)
+            result["result"]["replayable"] = bool(ids) and supports_replay(result["kind"], result["result"]) and db(
+                store.revision_available, ids)
+        return result
+
+    @router.get("/{job_id}/rows", summary="分页查看原始行情或量化结果明细", dependencies=[Depends(authorize)])
+    def rows(job_id: str, ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
+             pageSize: Annotated[int, Query(ge=1, le=100)] = 20, section: str | None = None) -> dict:
+        owner, job = identity(ownerId, job_id)
+        result = db(store.get, owner, job)
+        if result is None:
+            raise HTTPException(404, "量化任务不存在")
+        section = section or DEFAULT_SECTION[result["kind"]]
+        if section not in SECTIONS:
+            raise HTTPException(422, "结果分区无效")
+        if section == "marketData":
+            return db(store.market_rows, owner, job, pageNum, pageSize)
+        return db(store.rows, owner, job, section, pageNum, pageSize)
+
+    return router
