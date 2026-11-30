@@ -205,7 +205,7 @@ class RedisSnapshotStore:
                     patch_modules[key] = incoming
             elif (prior.get("lastAttemptAt") or "") > (incoming.get("lastAttemptAt") or "") or (prior.get("lastSuccessAt") or "") > (incoming.get("lastAttemptAt") or ""):
                 patch_modules[key] = prior
-            elif prior.get("data") is not None and reusable_module(key, prior):
+            elif reusable_module(key, prior):
                 # 降级时只修改最新有效数据的状态，不用采集开始前的副本覆盖并发成功。
                 patch_modules[key] = {**prior, "status": "STALE", "lastAttemptAt": incoming.get("lastAttemptAt"), "message": incoming.get("message")}
                 if incoming.get("tradeDate") is None:
@@ -214,8 +214,8 @@ class RedisSnapshotStore:
         if not isinstance(new_modules, dict) or not isinstance(old_modules, dict):
             raise ValueError("Redis 快照模块格式无效")
         changed_modules = sorted(
-            key for key in set(old_modules) | set(new_modules)
-            if old_modules.get(key) != new_modules.get(key)
+            key for key, module in patch_modules.items()
+            if old_modules.get(key) != module
         )
         snapshot_id = uuid4().hex
         current = {**previous,**snapshot,"modules":new_modules,"snapshotId":snapshot_id}

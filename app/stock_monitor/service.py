@@ -115,8 +115,12 @@ def normalize_quote(symbol: str, raw: dict[str, Any], collected_at: datetime) ->
     }
 
 
-def normalize_profile(symbol: str, raw: dict[str, Any], quote: dict[str, Any] | None,
-                      updated_at: datetime) -> dict[str, Any]:
+def profile_market_cap(raw: dict[str, Any] | None) -> float | None:
+    """读取雪球资料或报价中的总市值。"""
+    return _number(raw.get("market_capital")) if raw is not None else None
+
+
+def normalize_profile(symbol: str, raw: dict[str, Any], updated_at: datetime) -> dict[str, Any]:
     if not valid_symbol(symbol) or not isinstance(raw, dict):
         raise ValueError("雪球个股资料格式不正确")
     industry = raw.get("industry") or raw.get("industry_name") or raw.get("所属行业")
@@ -140,14 +144,11 @@ def normalize_profile(symbol: str, raw: dict[str, Any], quote: dict[str, Any] | 
         except ValueError:
             parsed = _source_time(listing)
             listing_date = parsed.date().isoformat() if parsed else None
-    capital = _number(raw.get("market_capital"))
-    if capital is None and quote is not None:
-        capital = _number(quote.get("market_capital"))
     return {
         "symbol": symbol,
         "industry": industry or None,
         "listingDate": listing_date,
-        "marketCap": capital,
+        "marketCap": profile_market_cap(raw),
         "updatedAt": updated_at.astimezone(SHANGHAI).isoformat(timespec="seconds"),
     }
 

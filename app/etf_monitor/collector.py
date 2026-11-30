@@ -117,15 +117,10 @@ class EtfStore:
             current_items = {symbol: {**item, "priceSeries": [],
                                      "quote": {**item["quote"], "tradeDate": None} if item.get("quote") else None}
                              for symbol, item in current_items.items()}
-        snapshot = {**snapshot, "items": list(current_items.values()),
-                    "generatedAt": max(snapshot["generatedAt"], previous.get("generatedAt", ""))}
-        changed = sorted(symbol for symbol in set(previous_items) | set(current_items)
-                         if previous_items.get(symbol) != current_items.get(symbol))
         base_id = self.client.get(STATE_KEY)
         state_id = uuid4().hex
-        payload = {**snapshot, "stateId": state_id}
         pipe = self.client.pipeline(transaction=True)
-        fresh = [item for item in snapshot["items"]
+        fresh = [item for item in current_items.values()
                  if isinstance(item.get("quote"), dict)
                  and item["quote"].get("status") == "FRESH"
                  and item["quote"].get("price") is not None
@@ -138,11 +133,13 @@ class EtfStore:
             symbols_key = f"{PRICE_SYMBOLS_PREFIX}{day}"
             old_symbols = json.loads(self.client.get(symbols_key) or "[]")
             for item in fresh:
-                points = {p["collectedAt"]: p for p in self.series(day, item["symbol"])}
+                symbol = item["symbol"]
+                points = {p["collectedAt"]: p for p in self.series(day, symbol)}
                 points.update({p["collectedAt"]: p for p in item["priceSeries"]})
-                item["priceSeries"] = sorted(points.values(), key=lambda p: p["collectedAt"])
-                pipe.set(f"{PRICE_PREFIX}{day}:{item['symbol']}",
-                         json.dumps(item["priceSeries"], ensure_ascii=False, allow_nan=False))
+                series = sorted(points.values(), key=lambda p: p["collectedAt"])
+                current_items[symbol] = {**item, "priceSeries": series}
+                pipe.set(f"{PRICE_PREFIX}{day}:{symbol}",
+                         json.dumps(series, ensure_ascii=False, allow_nan=False))
             pipe.set(symbols_key, json.dumps(sorted(set(old_symbols) | {
                 item["symbol"] for item in fresh
             })))
@@ -152,6 +149,10 @@ class EtfStore:
                 for symbol in json.loads(self.client.get(index_key) or "[]"):
                     pipe.delete(f"{PRICE_PREFIX}{old_day}:{symbol}")
                 pipe.delete(index_key)
+        changed = sorted(symbol for symbol in set(previous_items) | set(current_items)
+                         if previous_items.get(symbol) != current_items.get(symbol))
+        payload = {**snapshot, "items": list(current_items.values()), "stateId": state_id,
+                   "generatedAt": max(snapshot["generatedAt"], previous.get("generatedAt", ""))}
         pipe.set(SNAPSHOT_KEY, json.dumps(payload, ensure_ascii=False, allow_nan=False))
         pipe.set(STATE_KEY, state_id)
         pipe.publish(UPDATES_CHANNEL, json.dumps({
@@ -234,7 +235,7 @@ class EtfCollector:
                 metadata = ({"exception_type": exc.exception_type, "root_type": exc.root_type,
                              "http_status": exc.http_status, "category": exc.category}
                             if isinstance(exc, EtfSourceError) else error_metadata(exc))
-                if redis_failure_kind(exc) or metadata["category"] == "UNEXPECTED":
+                if metadata["category"] == "UNEXPECTED":
                     log_failure(LOGGER, (
                         f"etf type={metadata['exception_type']} root={metadata['root_type']} "
                         f"http={metadata['http_status']} category={metadata['category']}"
@@ -263,19 +264,13 @@ class EtfCollector:
                 else:
                     items.append({**entry, "quote": None, "priceSeries": []})
                 continue
-            point = {"collectedAt": collected_at, "price": quote["price"]}
-            series = [entry for entry in (self.store.series(day, symbol) if day else [])
-                      if entry.get("collectedAt") != collected_at]
-            if day is not None:
-                series.append(point)
-            series.sort(key=lambda entry: entry["collectedAt"])
             items.append({
                 **entry,
                 "quote": {key: value for key, value in quote.items()
                           if key not in {"symbol", "code", "name", "market", "closeConfirmed"}}
                 | {"source": "SINA_ETF", "tradeDate": day,
                    "collectedAt": collected_at, "status": "FRESH"},
-                "priceSeries": series,
+                "priceSeries": [{"collectedAt": collected_at, "price": quote["price"]}] if day else [],
             })
         if self.mode == "auto" and self.store.client.get(LOCK_KEY) != token:
             raise SourceControlError("业务任务锁已失效")

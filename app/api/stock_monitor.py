@@ -21,7 +21,7 @@ from app.runtime.resources import SourceResourceError
 from app.stock_monitor.service import SAMPLE_LOCK_KEY
 from app.providers.exchange_stocks import ExchangeStockProvider, log_dictionary_failure
 from app.providers.xueqiu import XueqiuProvider, XueqiuSourceError
-from app.stock_monitor.service import MonitorStore, normalize_profile, valid_symbol
+from app.stock_monitor.service import MonitorStore, normalize_profile, profile_market_cap, valid_symbol
 
 
 LOGGER = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ class ProfileRequest(BaseModel):
     symbols: list[str]
 
 
-def fresh_profile_quote(quote,symbol,now):
+def _fresh_profile_market_cap(quote: Any, symbol: str, now: datetime) -> float | None:
     if not isinstance(quote,dict) or quote.get('symbol') != symbol or quote.get('source') != 'XQ' or quote.get('status') != 'FRESH':
         return None
     try:
@@ -42,14 +42,13 @@ def fresh_profile_quote(quote,symbol,now):
     except (ValueError,KeyError,TypeError):
         return None
     capital = quote.get('marketCap')
-    if isinstance(capital,bool):
+    if capital is None or isinstance(capital, bool):
         return None
     try:
-        if capital is not None and (not math.isfinite(float(capital)) or float(capital) < 0):
-            return None
-    except (TypeError,ValueError):
+        value = float(capital)
+    except (TypeError, ValueError):
         return None
-    return quote
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def create_monitor_router(
@@ -149,13 +148,13 @@ def create_monitor_router(
                     mode=mode,
                 )
                 def fetch(symbol: str) -> dict[str, Any]:
-                    cached = fresh_profile_quote(store.quote(symbol),symbol,datetime.now(SHANGHAI))
-                    raw_profile = source.profile(symbol)
-                    updated_at = datetime.now(SHANGHAI)
-                    profile = normalize_profile(symbol, raw_profile, None, updated_at)
+                    cached_quote = store.quote(symbol)
+                    cache_checked_at = datetime.now(SHANGHAI)
+                    profile = normalize_profile(symbol, source.profile(symbol), datetime.now(SHANGHAI))
                     if profile["marketCap"] is None:
-                        profile = normalize_profile(symbol,raw_profile,
-                            {'market_capital':cached['marketCap']} if cached and cached.get('marketCap') is not None else source.quote(symbol),datetime.now(SHANGHAI))
+                        capital = _fresh_profile_market_cap(cached_quote, symbol, cache_checked_at)
+                        profile["marketCap"] = profile_market_cap(source.quote(symbol)) if capital is None else capital
+                        profile["updatedAt"] = datetime.now(SHANGHAI).isoformat(timespec="seconds")
                     return profile
                 actions = [(symbol, "xq", lambda code=symbol: fetch(code)) for symbol in symbols]
                 profiles_by_symbol = {}
