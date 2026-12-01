@@ -1,15 +1,15 @@
 # 日频研究回测输入与限制
 
-`app.quant.backtest.run_backtest` 接收 JSON 对象并返回 JSON 对象。只支持 `frequency=daily`、`signalTime=close`；第一个交易日的收盘信号最早于下一交易日开盘尝试买入，买入后最早下一交易日卖出。只支持一个资产类型和一个可比组，不同类型或组分别运行。
+工作台创建 `BACKTEST` 任务，由 Python 从数据库加载固定的历史证券、行情和开盘证据，再调用 AKQuant 0.4.7 日频引擎。用户可选择已归档研究任务或有可比历史状态的自选标的。只支持 `frequency=daily`、`signalTime=close`；第一个交易日的收盘信号最早于下一交易日开盘尝试买入，买入后最早下一交易日卖出。只支持一个资产类型和一个可比组，不同类型或组分别运行。
 
 ## 请求
 
 - `strategy`：`short`、`medium`、`long`；`assetType`：`STOCK` 或 `ETF`；`group`：非空可比组标识；`dataVersion`、`factorVersion`：非空版本标识。
-- `coverage`：`calendar`、`universe`、`statuses`、`limits`、`openLiquidity`、`corporateActions`、`benchmark`、`factors` 全为布尔 `true`，同时提供非空 `evidenceVersion`。这是调用方对数据覆盖的声明，并不替代外部证据核验。
+- `coverage`：`calendar`、`universe`、`statuses`、`limits`、`openLiquidity`、`corporateActions`、`benchmark`、`factors` 全为布尔 `true`，同时提供非空 `evidenceVersion`。覆盖状态由后台逐日核验后内部传递给引擎。
 - `costs`：`buyCommission`、`sellCommission`、`sellTax`、`slippage` 均为小于 1 的非负费率，`minCommission` 为单笔最低佣金（元）。不得省略或预置成本。
-- `days`：交易日按日期递增，调用方负责提供完整交易日历；每一天提供 `date`、`benchmarkClose`、带时区的 `benchmarkAvailableAt` 和 `items`。
+- `days`：交易日按日期递增，服务端读取已验证的完整交易日历；每一天提供 `date`、`benchmarkClose`、带时区的 `benchmarkAvailableAt` 和 `items`。
 - `items`：每个交易日均包含整个回测区间证券集合的状态，上市前及退市后也需提供 `listed=false` 记录。每条包括 `symbol`、`assetType`、`group`、`listed`、`st`、`suspended`、`statusAvailableAt`、`corporateActions`。状态必须在当天 09:30 前可见，权益事件必须显式传入空数组；非空则拒绝。
-- 在市证券还需提供不复权 `close`、`closeAvailableAt` 以及 `signal`：`eligible`、0 到 1 的 `score`（入选时必需）、`trendBelow`、`availableAt`；信号和收盘价只能当日 15:00 后可见。停牌证券的 `close` 由有证据的最近收盘价表示，不可用时禁止计算。
+- 在市证券还需提供不复权 `close`、`closeAvailableAt` 以及 `signal`：`eligible`、0 到 1 的 `score`（入选时必需）、`trendBelow`、`availableAt`；信号和收盘价只能当日 15:00 后可见。停牌证券若缺当日收盘价，使用有证据的最近收盘价估值，结果保留 `valuationFrom` 所对应的证据日期；缺估值则该区间不可用。
 - 在市且不停牌证券还需提供不复权 `open`、`high`、`low`、`volume`（股）、`upperLimit`、`lowerLimit`；另外必须有已核验当日 09:30 时可执行的 `openBuyVolume`、`openSellVolume`（股）及 `openAvailableAt`。全天最高、最低、成交量只用于数据一致性检查，不用于判断开盘成交。日K 本身不能证明开盘可执行数量，缺少证据时应拒绝。
 - 时间格式示例：`2024-01-02T09:30:00+08:00`。信号、行情、状态和基准的历史可见性均必须有独立依据；上游不得用最新修订数据冒充历史可见数据。
 

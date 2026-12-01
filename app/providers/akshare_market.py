@@ -58,12 +58,12 @@ class AkShareMarketProvider:
             raise
 
     def sector_fund_flow(self, sector_type: str) -> Any:
-        function = "stock_fund_flow_industry" if sector_type == "industry" else "stock_fund_flow_concept"
+        function = "stock_fund_flow_industry_ths" if sector_type == "industry" else "stock_fund_flow_concept_ths"
         return self._call(function, budget=THS_SECTOR_TIMEOUT_SECONDS, group="ths",
                           module="industrySectors" if sector_type == "industry" else "conceptSectors", symbol="即时")
 
     def market_fund_flow(self) -> Any:
-        return self._call("stock_fund_flow_individual", budget=THS_INDIVIDUAL_TIMEOUT_SECONDS, group="ths", module="marketFundFlow", symbol="即时")
+        return self._call("stock_fund_flow_individual_ths", budget=THS_INDIVIDUAL_TIMEOUT_SECONDS, group="ths", module="marketFundFlow", symbol="即时")
 
     def index_spot(self) -> Any:
-        return self._call("stock_zh_index_spot_sina", budget=SINA_INDEX_TIMEOUT_SECONDS, group="sina", module="coreIndices")
+        return self._call("index_zh_spot_sina", budget=SINA_INDEX_TIMEOUT_SECONDS, group="sina", module="coreIndices")

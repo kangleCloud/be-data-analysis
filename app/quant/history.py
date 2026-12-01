@@ -31,21 +31,6 @@ def validate_symbol(kind: str, symbol: str) -> None:
     raise ValueError("资产类型或证券代码超出量化研究范围")
 
 
-def validate_request(request: dict[str, Any]) -> None:
-    """校验日频研究边界并拒绝尚未收盘的当日日线。"""
-    kind, symbol = request.get("assetType"), request.get("symbol")
-    validate_symbol(kind, symbol)
-    allowed = ("raw", "qfq", "hfq") if kind == "STOCK" else ("raw",)
-    if request.get("frequency") != "daily" or request.get("adjust") not in allowed:
-        raise ValueError("行情频率或复权方式无效")
-    start, end = date_text(request.get("start")), date_text(request.get("end"))
-    now = datetime.now(SHANGHAI)
-    if start > end or end > now.date().isoformat():
-        raise ValueError("日期范围无效")
-    if end == now.date().isoformat() and now.time() < time(15):
-        raise ValueError("仅支持当日收盘后的完整日线")
-
-
 def _number(value: Any, *, optional: bool = False) -> float | None:
     if value is None or value == "":
         if optional:
@@ -71,51 +56,20 @@ def _bar(row: dict, *, has_amount: bool, has_turnover: bool = False) -> dict:
     return values
 
 
-def normalize(request: dict[str, Any], function: str, records: Any) -> dict[str, Any]:
+def normalize_daily(asset_type: str, start: str, end: str, records: Any) -> list[dict]:
     """将新浪日线裁剪为请求范围并保留缺失字段。"""
-    stock = request["assetType"] == "STOCK"
+    stock = asset_type == "STOCK"
     selected = {}
     for row in records:
         stamp = date_text(str(row.get("date"))[:10])
-        if not request["start"] <= stamp <= request["end"]:
+        if not start <= stamp <= end:
             continue
         if stamp in selected:
             raise ValueError("行情时间重复")
         selected[stamp] = {"time": stamp, **_bar(row, has_amount=stock, has_turnover=stock)}
     if not selected:
         raise ValueError("数据源在请求范围内未返回行情")
-    reasons = ["历史证券资格、价格连续性及修订可见性尚未独立核验"]
-    if any(row["amount"] is None for row in selected.values()):
-        reasons.append("缺少已核验成交额")
-    return {**{key: request[key] for key in ("assetType", "symbol", "frequency", "adjust")},
-            "source": SINA_SOURCE, "sourceFunction": function,
-            "requestedAt": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-            "rows": [selected[key] for key in sorted(selected)],
-            "quality": {"status": "LIMITED", "reasons": reasons}}
-
-
-def normalize_universe(asset_type: str, function: str, records: Any) -> dict[str, Any]:
-    """当前新浪清单仅用于发现标的。"""
-    rows = {}
-    for row in records:
-        symbol, name = str(row.get("代码", "")).lower(), str(row.get("名称", "")).strip()
-        if symbol.startswith(("sh", "sz", "bj")):
-            symbol = symbol[2:]
-        try:
-            validate_symbol(asset_type, symbol)
-        except ValueError:
-            continue
-        if not name or symbol in rows:
-            raise ValueError("证券名称缺失或代码重复")
-        rows[symbol] = {"symbol": symbol, "name": name, "assetType": asset_type,
-                        "group": None, "benchmark": None}
-    if not rows:
-        raise ValueError("证券池为空")
-    return {"assetType": asset_type, "source": SINA_SOURCE, "sourceFunction": function,
-            "requestedAt": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-            "rows": list(rows.values()), "quality": {
-                "status": "LIMITED", "reasons": ["仅当前列表，不可作为历史证券池",
-                "上市退市、历史 ST 和停复牌未核验", "ETF 分类和基准未核验"]}}
+    return [selected[key] for key in sorted(selected)]
 
 
 def normalize_adjustments(records: Any, basis: str, end: str) -> list[dict]:

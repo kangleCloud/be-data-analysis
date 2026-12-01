@@ -1,4 +1,4 @@
-"""AKShare 1.20.25 数据源说明；仅供阅读，不参与采集路由或读取配置。
+"""AKShare 1.20.70 数据源说明；仅供阅读，不参与采集路由或读取配置。
 
 清单中的参数为调用模板，认证值仅占位。业务可用判定是校验规则，
 不是实时健康结果；函数数、参数组合数和 HTTP 请求数含义不同。
@@ -61,22 +61,22 @@ def _quant_source(name: str, use: str, function: str, method: str, parameters: d
 _QUANT_DAILY = {"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
                 "path": "/realstock/company/{symbol}/hisdata_klc2/klc_kl.js"}
 _QUANT_EXTRA = (
-    _quant_source("stock-daily", "A 股不复权日线", "stock_zh_a_daily", "history",
+    _quant_source("stock-daily", "A 股不复权日线", "stock_zh_a_hist_sina", "history",
                   {"symbol": "{交易所代码}", "start_date": "{YYYYMMDD}", "end_date": "{YYYYMMDD}", "adjust": ""},
                   [_QUANT_DAILY, {"method": "GET", "scheme": "https", "domain": "stock.finance.sina.com.cn",
                    "path": "/stock/api/jsonp.php/var%20KKE_ShareAmount_{symbol}=/StockService.getAmountBySymbol"}],
                   "只保存原始日线；缺少成交额或换手率时留空"),
-    *(_quant_source(f"stock-{basis}", f"股票 {basis.upper()} 复权因子", "stock_zh_a_daily", "adjustment",
+    *(_quant_source(f"stock-{basis}", f"股票 {basis.upper()} 复权因子", "stock_zh_a_hist_sina", "adjustment",
                     {"symbol": "{交易所代码}", "adjust": f"{basis}-factor"},
                     [{"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
                       "path": f"/realstock/company/{{symbol}}/{basis}.js"}],
                     "独立保存因子，不保存另一份价格序列") for basis in ("qfq", "hfq")),
     _quant_source("etf-daily", "ETF 不复权日线", "fund_etf_hist_sina", "history",
                   {"symbol": "{交易所代码}"}, [_QUANT_DAILY], "未经核验的成交额不参与因子评分"),
-    _quant_source("index-daily", "指数基准日线", "stock_zh_index_daily", "history",
+    _quant_source("index-daily", "指数基准日线", "index_zh_daily_sina", "history",
                   {"symbol": "{交易所代码}"}, [{**_QUANT_DAILY, "path": "/realstock/company/{symbol}/hisdata/klc_kl.js"}],
                   "截取实际返回覆盖，指数仅保存原始价格"),
-    _quant_source("minute", "交易后复盘分钟 K 线", "stock_zh_a_minute", "minute",
+    _quant_source("minute", "交易后复盘分钟 K 线", "stock_zh_a_hist_min_sina", "minute",
                   {"symbol": "{交易所股票代码}", "period": "{1|5|15|30|60}", "adjust": ""},
                   [{"method": "GET", "scheme": "https", "domain": "quotes.sina.cn",
                     "path": "/cn/api/jsonp_v2.php/=/CN_MarketDataService.getKLineData",
@@ -86,10 +86,6 @@ _QUANT_EXTRA = (
                   [{"method": "GET", "scheme": "https", "domain": "vip.stock.finance.sina.com.cn",
                     "path": f"/quotes_service/api/json_v2.php/CN_Bill.{operation}"}
                    for operation in ("GetBillListCount", "GetBillList")], "保留同秒多笔，空结果不表示零成交"),
-    _quant_source("stock-list", "现时 A 股代码发现", "stock_zh_a_spot", "universe", {},
-                  [{"method": "GET", "scheme": "http", "domain": "vip.stock.finance.sina.com.cn",
-                    "path": f"/quotes_service/api/json_v2.php/Market_Center.{operation}"}
-                   for operation in ("getHQNodeStockCount", "getHQNodeData")], "当前名单不证明历史证券状态"),
 )
 
 
@@ -97,7 +93,7 @@ _QUANT_EXTRA = (
 SOURCES: tuple[dict[str, Any], ...] = (
     {
         "id": "calendar-sina", "uses": ["交易日历缓存", "量化交易日历持久化"],
-        "function": "tool_trade_date_hist_sina", "parameters": {},
+        "function": "calendar_trade_date_hist_sina", "parameters": {},
         "provider": "app.calendar.service.AkShareCalendarSource.dates",
         "endpoints": [{"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
                        "path": "/realstock/company/klc_td_sh.txt"}],
@@ -114,7 +110,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "industry-ths", "uses": ["行业板块行情与资金流（热力图/涨跌Top10/资金Top10同批复用）"],
-        "function": "stock_fund_flow_industry", "parameters": {"symbol": "即时"},
+        "function": "stock_fund_flow_industry_ths", "parameters": {"symbol": "即时"},
         "provider": "app.providers.akshare_market.AkShareMarketProvider.sector_fund_flow(industry)",
         "endpoints": [{"method": "GET", "scheme": "http", "domain": "data.10jqka.com.cn",
                        "path": "/funds/hyzjl/field/tradezdf/order/desc/ajax/1/free/1/"},
@@ -131,7 +127,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "concept-ths", "uses": ["概念板块行情与资金流（热力图/涨跌Top10/资金Top10同批复用）"],
-        "function": "stock_fund_flow_concept", "parameters": {"symbol": "即时"},
+        "function": "stock_fund_flow_concept_ths", "parameters": {"symbol": "即时"},
         "provider": "app.providers.akshare_market.AkShareMarketProvider.sector_fund_flow(concept)",
         "endpoints": [{"method": "GET", "scheme": "http", "domain": "data.10jqka.com.cn",
                        "path": "/funds/gnzjl/field/tradezdf/order/desc/ajax/1/free/1/"},
@@ -146,7 +142,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "individual-ths", "uses": ["全市场资金汇总", "市场宽度"],
-        "function": "stock_fund_flow_individual", "parameters": {"symbol": "即时"},
+        "function": "stock_fund_flow_individual_ths", "parameters": {"symbol": "即时"},
         "provider": "app.providers.akshare_market.AkShareMarketProvider.market_fund_flow",
         "endpoints": [{"method": "GET", "scheme": "http", "domain": "data.10jqka.com.cn",
                        "path": "/funds/ggzjl/field/code/order/desc/ajax/1/free/1/"},
@@ -159,7 +155,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
         "semantics": ["个股纯数值资金为元；显式元/万/亿转换为元",
                       "全市场流入、流出和涨跌计数来自同批有效去重股票",
                       "只改即时个股准确域名与zdf分页路径为code；保留原AKShare解析，排序不支持则失败；行业/概念及非即时参数不改",
-                      "仅AKShare 1.20.25精确即时路径：页数发现串行、两页滑动窗口包含请求中和未消费页；两条固定通道各自独占持久Session，原请求头/代理/超时选项保持；预取使用原ths.js/MiniRacer签名，显式释放mini-racer上下文；按序原解析，每页一次；额外AUTO全局/THS名额立即申请，拿不到串行，续租与强制回收所有权清理，长批次不重置首HTTP120秒门禁",
+                      "仅AKShare 1.20.70精确即时路径：页数发现串行、两页滑动窗口包含请求中和未消费页；两条固定通道各自独占持久Session，原请求头/代理/超时选项保持；预取使用原ths.js/MiniRacer签名，显式释放mini-racer上下文；按序原解析，每页一次；额外AUTO全局/THS名额立即申请，拿不到串行，续租与强制回收所有权清理，长批次不重置首HTTP120秒门禁",
                       "额外页AUTO占一个全局/THS名额，租约续租；父进程强制回收后按采集身份清理额外租约；MANUAL不触碰AUTO配额",
                       "同一长分页批次只在首个HTTP设置120秒门禁，不因键到期重置；仅保留当前两页原响应，全页完整才发布，使用实际批次完成时间",
                       "交易日采用日历日期，汇总时间采用实际采集完成时间"],
@@ -167,7 +163,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "indices-sina", "uses": ["五只核心指数行情与曲线"],
-        "function": "stock_zh_index_spot_sina", "parameters": {},
+        "function": "index_zh_spot_sina", "parameters": {},
         "provider": "app.providers.akshare_market.AkShareMarketProvider.index_spot",
         "endpoints": [{"method": "GET", "scheme": "http", "domain": "vip.stock.finance.sina.com.cn",
                        "path": "/quotes_service/api/json_v2.php/Market_Center.getHQNodeStockCountSimple",
@@ -346,7 +342,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
 def render_sources(*, as_json: bool = False) -> str:
     """只序列化静态说明；不导入配置、Provider、Redis 或网络库。"""
     payload = {
-        "schemaVersion": 1, "akshareVersion": "1.20.25",
+        "schemaVersion": 1, "akshareVersion": "1.20.70",
         "verificationStatus": "NOT_CHECKED",
         "notice": "仅为接口说明，本命令不发起真实请求，不证明任何源当前健康",
         "uniqueFunctionCount": len({source["function"] for source in SOURCES}),

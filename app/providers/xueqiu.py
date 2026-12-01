@@ -56,7 +56,7 @@ class XueqiuProvider:
     def __init__(self, token: str, timeout_seconds: int = 15, *, api: Any = None, executor: Any = None, mode: str = "auto") -> None:
         if not token:
             raise ValueError("雪球令牌未配置")
-        # AKShare 1.20.25 用 datetime.fromtimestamp 生成无时区的“时间”字符串。
+        # AKShare 用 datetime.fromtimestamp 生成无时区的“时间”字符串，按上海时区解析。
         os.environ["TZ"] = "Asia/Shanghai"
         time.tzset()
         self._token = token

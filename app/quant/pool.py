@@ -1,4 +1,4 @@
-"""指定研究池与可信历史证据导入。"""
+"""研究证券与可信历史证据导入。"""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -6,6 +6,7 @@ from math import isfinite
 from typing import Any
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
+from app.quant.store import universe_key
 
 
 @dataclass(frozen=True)
@@ -16,31 +17,6 @@ class Instrument:
     symbol: str
     group: str | None = None
     benchmark: str | None = None
-
-
-def research_pool(value: str) -> tuple[Instrument, ...]:
-    """解析研究池并补齐所引用的基准。"""
-    entries: dict[tuple[str, str], Instrument] = {}
-    for token in filter(None, (item.strip() for item in value.split(","))):
-        parts = [item.strip() for item in token.split(":")]
-        if len(parts) < 2:
-            raise ValueError("研究池标的格式错误")
-        kind, symbol = parts[:2]
-        validate_symbol(kind, symbol)
-        if (kind == "INDEX" and len(parts) != 2
-                or kind != "INDEX" and (len(parts) != 4 or not all(parts[2:]))):
-            raise ValueError("研究池需要比较组和基准")
-        if (kind, symbol) in entries:
-            raise ValueError("研究池含重复证券")
-        instrument = Instrument(*parts)
-        if instrument.benchmark:
-            validate_symbol("INDEX", instrument.benchmark)
-        entries[kind, symbol] = instrument
-    for instrument in list(entries.values()):
-        if instrument.benchmark:
-            key = "INDEX", instrument.benchmark
-            entries.setdefault(key, Instrument(*key))
-    return tuple(entries.values())
 
 
 def _time(value: str) -> datetime:
@@ -63,23 +39,32 @@ def import_evidence(store: Any, payload: Any, now: datetime) -> int:
         if not isinstance(item, dict):
             raise ValueError("证据记录必须为对象")
         series, kind, symbol = item.get("series"), item.get("assetType"), item.get("symbol")
-        if series not in ("STATUS", "EXECUTION", "ACTIONS", "DAILY", "QFQ", "HFQ", "CALENDAR", "CALSPAN"):
+        if series not in ("STATUS", "EXECUTION", "ACTIONS", "DAILY", "QFQ", "HFQ", "CALENDAR", "CALSPAN", "UNIVERSE"):
             raise ValueError("证据类型不受支持")
         if series in ("CALENDAR", "CALSPAN"):
             if kind != "MARKET" or symbol != "":
                 raise ValueError("交易日历证据需要 MARKET 和空证券代码")
+        elif series == "UNIVERSE":
+            if symbol != "":
+                raise ValueError("历史证券池证据的证券代码须为空")
         else:
             validate_symbol(kind, symbol)
         day = date_text(item.get("tradeDate"))
-        seen_key = series, kind, symbol, day
-        if seen_key in seen:
-            raise ValueError("文件内同一证据日期重复")
-        seen.add(seen_key)
         at = _time(item.get("availableAt"))
         source = item.get("source")
         body = item.get("body")
         if not isinstance(source, str) or not source.strip() or len(source) > 255 or at > now:
             raise ValueError("需要真实出处且可见时间不得位于未来")
+        if series == "UNIVERSE":
+            from app.quant.universe import verified_universe
+
+            snapshot = verified_universe(day, kind, body, source, at)
+            symbol = universe_key(body["group"])
+            body = snapshot.archive()
+        seen_key = series, kind, symbol, day
+        if seen_key in seen:
+            raise ValueError("文件内同一证据日期重复")
+        seen.add(seen_key)
         if series == "ACTIONS":
             if not isinstance(body, list) or any(not isinstance(event, dict) or not event.get("type") for event in body):
                 raise ValueError("权益记录需为含事件类型的数组；确认无事件时传空数组")

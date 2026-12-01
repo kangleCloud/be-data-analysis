@@ -54,7 +54,7 @@ class QuantWorker:
         """仅对共享日历已确认、已经到了采集时间的交易日入队。"""
         if now.time() >= time(17, 30) and self.calendar.cached_day_status(now.date()) is True:
             day = now.date().isoformat()
-            parameters = {"dataType": "DAILY", "assetType": "STOCK", "group": "MAIN",
+            parameters = {"dataType": "DAILY", "mode": "FILL_GAPS", "assetType": "STOCK", "group": "MAIN",
                           "startDate": three_year_boundary(now.date()).isoformat(), "endDate": day}
             self.store.submit(SYSTEM, system_id("collect-auto", day), "COLLECT", parameters)
 
@@ -127,9 +127,9 @@ class QuantWorker:
         if kind == "COLLECT":
             quality, result, rows = self.research.collect(job)
             revision = result.get("universeRevisionId")
-            next_shard = result.get("historyBackfillNext")
+            next_shard = result.pop("historyBackfillNext", None)
             history = (None if revision is None or next_shard is None else {
-                "dataType": "DAILY", "assetType": result["assetType"], "group": result["group"],
+                "dataType": "DAILY", "mode": "FILL_GAPS", "assetType": result["assetType"], "group": result["group"],
                 "endDate": result["asOf"], "historyBackfill": next_shard, "universeRevisionId": revision,
                 **({"startDate": parameters["startDate"]} if "startDate" in parameters else {}),
             })
@@ -147,16 +147,8 @@ class QuantWorker:
             if replay is not None:
                 quality, result, rows = self._replay(job, replay)
             else:
-                quality, result, rows = self._compute(self.research, kind, parameters, job["started_time"])
-                visible = {key: value for key, value in parameters.items() if key not in (
-                    "universeRevisionId", "queuedHistory",
-                )}
-                result["runInput"] = {"parameters": visible, "startedAt": job["started_time"].isoformat()}
-                revision = result.get("universeRevisionId")
-                if revision is not None:
-                    result["runInput"]["universeRevisionId"] = revision
-                else:
-                    result["runInput"]["pool"] = [asdict(item) for item in self.research.pool]
+                frozen = self._freeze_input(job)
+                quality, result, rows = self._compute(self.research, kind, frozen)
                 if parameters.get("queuedHistory") is not None:
                     followup = self._history_job(job["owner_id"], parameters["queuedHistory"])
         else:
@@ -175,16 +167,37 @@ class QuantWorker:
         version = parameters["universeRevisionId"]
         return (owner, system_id(f"backfill-{version}-{shard}", parameters["endDate"]), "COLLECT", parameters)
 
+    def _freeze_input(self, job):
+        if job.get("run_input") is not None:
+            return job["run_input"]
+        parameters, started = job["parameters"], job["started_time"]
+        visible = {key: value for key, value in parameters.items()
+                   if key not in ("universeRevisionId", "queuedHistory")}
+        frozen = {"parameters": visible, "startedAt": started.isoformat()}
+        if job["kind"] == "BACKTEST":
+            universe, revision = self.research.resolve_backtest(job["owner_id"], parameters, started)
+            frozen["instruments"] = [asdict(item) for item in universe]
+            frozen["universeRevisionId"] = revision
+        else:
+            frozen["universeRevisionId"] = self.research.resolve_research(parameters, started)
+            # 夜间任务可以跨零点，固定申请实际开始时刻，避免第二天才采到的数据冒充前一天可见。
+            if "universeRevisionId" in parameters:
+                frozen["signalAt"] = started.isoformat()
+        self.store.freeze_run_input(job, frozen)
+        return frozen
+
     @staticmethod
-    def _compute(engine, kind, parameters, requested):
+    def _compute(engine, kind, frozen):
+        parameters = frozen["parameters"]
+        requested = datetime.fromisoformat(frozen["startedAt"])
+        revision = frozen["universeRevisionId"]
         if kind == "BACKTEST":
-            return engine.simulate(parameters, requested)
-        revision = parameters.get("universeRevisionId")
+            universe = tuple(Instrument(**item) for item in frozen["instruments"])
+            return engine.simulate(parameters, requested, universe, revision)
+        signal = datetime.fromisoformat(frozen["signalAt"]) if "signalAt" in frozen else None
         return engine.research(parameters["asOf"], requested, asset_type=parameters.get("assetType"),
                                group=parameters.get("group"), strategy=parameters.get("strategy"),
-                               universe_revision_id=revision,
-                               # 系统夜间研究以实际开始时刻为可见截止，跨 0 点仍能覆盖当日收盘数据。
-                               signal_at=requested if revision is not None else None)
+                               universe_revision_id=revision, signal_at=signal)
 
     def _replay(self, job: dict, old_id: str):
         kind, owner = job["kind"], job["owner_id"]
@@ -192,20 +205,19 @@ class QuantWorker:
         if original is None or original["status"] != "SUCCEEDED" or original["kind"] != kind:
             raise ValueError("指定的同类量化任务不存在或未完成")
         result = original.get("result") or {}
-        source = result.get("runInput")
         if not supports_replay(kind, result):
             raise ValueError("原研究使用的因子、策略或撮合版本无法重放")
+        frozen = self.store.run_input(owner, old_id)
+        if frozen is None:
+            raise ValueError("任务未保存原始证券池和参数")
         ids = self.store.evidence_ids(owner, old_id)
         if not ids:
             raise ValueError("原研究未保存可供重放的证据")
         pinned = self.store.pinned(ids)
-        engine = QuantResearch(pinned, None, tuple(Instrument(**item) for item in source.get("pool", ())))
-        parameters = dict(source["parameters"])
-        if "universeRevisionId" in source:
-            parameters["universeRevisionId"] = source["universeRevisionId"]
-        quality, replayed, rows = self._compute(engine, kind, parameters,
-                                                datetime.fromisoformat(source["startedAt"]))
+        engine = QuantResearch(pinned, None)
+        quality, replayed, rows = self._compute(engine, kind, frozen)
         if replayed.get("dataVersion") != result.get("dataVersion"):
             raise ValueError("归档证据无法按原数据版本重放")
-        replayed.update({"runInput": source, "replayedFromJobId": old_id})
+        self.store.freeze_run_input(job, frozen)
+        replayed["replayedFromJobId"] = old_id
         return quality, replayed, rows

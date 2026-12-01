@@ -709,7 +709,7 @@ class SourceExecutor:
                 process.close()
             if queue is not None:
                 queue.close()
-            if call.function == "stock_fund_flow_individual" and call.parameters.get("symbol") == "即时" and self.mode == "auto":
+            if call.function == "stock_fund_flow_individual_ths" and call.parameters.get("symbol") == "即时" and self.mode == "auto":
                 self.control.release_extra(call.group, token)
             if keys is not None:
                 self.control.release(keys, token)

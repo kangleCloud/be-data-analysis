@@ -33,35 +33,26 @@ class AkShareQuantProvider:
         ))
         return function, frame.to_dict("records") if hasattr(frame, "to_dict") else frame
 
-    def history(self, asset_type: str, symbol: str, frequency: str, adjust: str,
-                start: str, end: str) -> tuple[str, Any]:
-        """获取日线。指数及 ETF 源只保证可获取原始行情。"""
-        function = {"ETF": "fund_etf_hist_sina", "STOCK": "stock_zh_a_daily",
-                    "INDEX": "stock_zh_index_daily"}[asset_type]
+    def history(self, asset_type: str, symbol: str, start: str, end: str) -> tuple[str, Any]:
+        """获取不复权日线，复权因子由专用接口单独读取。"""
+        function = {"ETF": "fund_etf_hist_sina", "STOCK": "stock_zh_a_hist_sina",
+                    "INDEX": "index_zh_daily_sina"}[asset_type]
         params = {"symbol": sina_symbol(asset_type, symbol)}
         if asset_type == "STOCK":
             params.update(start_date=start.replace("-", ""), end_date=end.replace("-", ""),
-                          adjust={"raw": "", "qfq": "qfq", "hfq": "hfq"}[adjust])
-        elif adjust != "raw":
-            raise ValueError("该品种暂无已核验复权因子")
+                          adjust="")
         domains = HISTORY_DOMAINS + ("stock.finance.sina.com.cn",) if asset_type == "STOCK" else HISTORY_DOMAINS
         return self._call(function, params, domains)
 
-    def universe(self, asset_type: str) -> tuple[str, Any]:
-        """读取当前新浪列表，此列表不能表示历史资格。"""
-        function = "stock_zh_a_spot" if asset_type == "STOCK" else "fund_etf_category_sina"
-        params = {} if asset_type == "STOCK" else {"symbol": "ETF基金"}
-        return self._call(function, params, QUOTE_DOMAINS, budget=max(180, self.timeout_seconds + 17))
-
     def adjustment(self, symbol: str, basis: str) -> tuple[str, Any]:
         """独立读取股票复权因子，不请求或保存另一份价格序列。"""
-        return self._call("stock_zh_a_daily",
+        return self._call("stock_zh_a_hist_sina",
                           {"symbol": sina_symbol("STOCK", symbol), "adjust": f"{basis}-factor"},
                           HISTORY_DOMAINS)
 
     def minute(self, asset_type: str, symbol: str, period: int) -> tuple[str, Any]:
         """读取新浪实际提供的有限分钟窗口。"""
-        return self._call("stock_zh_a_minute",
+        return self._call("stock_zh_a_hist_min_sina",
                           {"symbol": sina_symbol(asset_type, symbol), "period": str(period), "adjust": ""},
                           ("quotes.sina.cn",))
 
@@ -73,4 +64,4 @@ class AkShareQuantProvider:
 
     def calendar(self) -> tuple[str, Any]:
         """读取新浪完整交易日日历，研究窗口由调用方裁剪。"""
-        return self._call("tool_trade_date_hist_sina", {}, HISTORY_DOMAINS)
+        return self._call("calendar_trade_date_hist_sina", {}, HISTORY_DOMAINS)

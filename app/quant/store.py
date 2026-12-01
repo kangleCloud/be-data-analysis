@@ -12,9 +12,10 @@ from uuid import uuid4
 
 from app.quant.history import PRICE_FIELDS, SHANGHAI, SINA_SOURCE, adjusted_rows
 
-JOB_FIELDS = ("jobId", "requestId", "kind", "status", "quality", "createdAt", "updatedAt", "result", "error")
+JOB_FIELDS = ("jobId", "requestId", "kind", "status", "quality", "createdAt", "updatedAt", "result", "error", "researchDate")
 JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality,
-                  create_time AS createdAt, update_time AS updatedAt, result, error"""
+                  create_time AS createdAt, update_time AS updatedAt, result, error,
+                  CASE WHEN kind='RESEARCH' THEN JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.asOf')) END AS researchDate"""
 PRUNE_FACTOR = """(target.series NOT IN ('QFQ','HFQ') OR EXISTS (
                        SELECT 1 FROM quant_data_revision newer WHERE newer.series=target.series
                        AND newer.asset_type=target.asset_type AND newer.symbol=target.symbol
@@ -38,6 +39,11 @@ def canonical(value: Any) -> str:
 def digest(value: Any) -> str:
     """计算规范化值的 SHA256。"""
     return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def universe_key(group: str) -> str:
+    """以稳定的序列代码标识同类证券池。"""
+    return digest(group)[:12]
 
 
 def utc(value: datetime) -> datetime:
@@ -113,6 +119,8 @@ class MySQLStore:
         result["createdAt"] = local_iso(result["createdAt"])
         result["updatedAt"] = local_iso(result["updatedAt"])
         result["result"] = json.loads(result["result"]) if result["result"] is not None else None
+        if result["kind"] == "RESEARCH" and result["researchDate"] is None and result["result"] is not None:
+            result["researchDate"] = result["result"].get("asOf")
         return result
 
     def submit(self, owner: str, request_id: str, kind: str, parameters: dict) -> dict:
@@ -176,6 +184,57 @@ class MySQLStore:
                 ORDER BY r.row_index LIMIT %s OFFSET %s""", (*args, size, (page - 1) * size))
             return {"list": [json.loads(row["body"]) for row in cursor.fetchall()], "total": total}
 
+    def backtest_options(self, kind: str, group: str, start: str, end: str,
+                         keyword: str, page: int, size: int) -> dict:
+        """列出带开盘可见状态的证券及覆盖日期，执行时另行验证完整性。"""
+        scope, args = self._backtest_scope(kind, group, start, end, "AND symbol LIKE %s", (keyword + "%",))
+        with self.cursor() as cursor:
+            cursor.execute(scope + " SELECT COUNT(*) AS total FROM coverage", args)
+            total = cursor.fetchone()["total"]
+            cursor.execute(scope + """ SELECT symbol, benchmark, start_date, end_date
+                    FROM coverage ORDER BY symbol LIMIT %s OFFSET %s""",
+                (*args, size, (page - 1) * size))
+            return {"total": total, "list": [
+                {"assetType": kind, "group": group, "symbol": row["symbol"], "benchmark": row["benchmark"],
+                 "startDate": row["start_date"].isoformat(), "endDate": row["end_date"].isoformat()}
+                for row in cursor.fetchall()
+            ]}
+
+    def backtest_benchmarks(self, kind: str, group: str, start: str, end: str,
+                            symbols: list[str]) -> dict[str, str]:
+        """解析选中证券在本次区间内有证据且无冲突的历史基准。"""
+        criteria = "AND symbol IN (" + ",".join(["%s"] * len(symbols)) + ")"
+        scope, args = self._backtest_scope(kind, group, start, end, criteria, tuple(symbols))
+        with self.cursor() as cursor:
+            cursor.execute(scope + " SELECT symbol, benchmark FROM coverage", args)
+            return {row["symbol"]: row["benchmark"] for row in cursor.fetchall()}
+
+    @staticmethod
+    def _backtest_scope(kind, group, start, end, symbol_predicate, symbol_args):
+        # 最新一条在开盘前已可见的状态决定当日分组；跨期换组或换基准不出现在可选目录。
+        query = f"""WITH available AS (
+            SELECT symbol, trade_date, content_hash,
+                ROW_NUMBER() OVER (PARTITION BY symbol,trade_date ORDER BY available_time DESC,id DESC) AS rank_at_open
+            FROM quant_data_revision WHERE series='STATUS' AND asset_type=%s
+            AND trade_date BETWEEN %s AND %s AND available_time<=TIMESTAMP(trade_date,'01:30:00')
+            {symbol_predicate}
+        ), states AS (
+            SELECT a.symbol,a.trade_date,
+                JSON_UNQUOTE(JSON_EXTRACT(p.body,'$.group')) AS peer_group,
+                JSON_UNQUOTE(JSON_EXTRACT(p.body,'$.benchmark')) AS benchmark,
+                JSON_UNQUOTE(JSON_EXTRACT(p.body,'$.listed')) AS listed
+            FROM available a JOIN quant_data_payload p ON p.content_hash=a.content_hash
+            WHERE a.rank_at_open=1
+        ), coverage AS (
+            SELECT symbol, MIN(benchmark) AS benchmark,
+                MIN(CASE WHEN listed='true' THEN trade_date END) AS start_date,
+                MAX(CASE WHEN listed='true' THEN trade_date END) AS end_date
+            FROM states GROUP BY symbol
+            HAVING COUNT(*)=SUM(peer_group=%s AND benchmark REGEXP '^(sh|sz)[0-9]{{6}}$')
+                AND COUNT(DISTINCT benchmark)=1 AND SUM(listed='true')>0
+        )"""
+        return query, (kind, start, end, *symbol_args, group)
+
     def market_rows(self, owner: str, job_id: str, page: int, size: int) -> dict:
         """直接分页读取所引用的原始行情，避免同批重复落库存。"""
         ids = self.evidence_ids(owner, job_id)
@@ -230,7 +289,7 @@ class MySQLStore:
     def claim(self) -> dict | None:
         """原子领取最早工作或恢复租约过期的工作。"""
         with self.cursor() as cursor:
-            cursor.execute("""SELECT job_id, kind, owner_id, parameters, started_time FROM quant_analysis_job
+            cursor.execute("""SELECT job_id, kind, owner_id, parameters, started_time, run_input FROM quant_analysis_job
                 WHERE (status='QUEUED' OR (status='RUNNING' AND lease_until < UTC_TIMESTAMP(6)))
                 ORDER BY JSON_EXTRACT(parameters,'$.historyBackfill') IS NOT NULL,
                          create_time, job_id LIMIT 1 FOR UPDATE SKIP LOCKED""")
@@ -243,6 +302,7 @@ class MySQLStore:
                 started_time=%s, lease_until=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 60 SECOND),
                 update_time=UTC_TIMESTAMP(6) WHERE job_id=%s""", (token, started, row["job_id"]))
             return {**row, "parameters": json.loads(row["parameters"]), "worker_token": token,
+                    "run_input": json.loads(row["run_input"]) if row["run_input"] else None,
                     "started_time": started.replace(tzinfo=timezone.utc)}
 
     def renew(self, job: dict) -> bool:
@@ -260,6 +320,21 @@ class MySQLStore:
             (job["job_id"], job["worker_token"]))
         if cursor.fetchone() is None:
             raise LeaseLostError("量化任务租约已失效")
+
+    def freeze_run_input(self, job: dict, value: dict) -> None:
+        """仅持租约的计算任务可冻结输入，换领后复用首次确定的范围。"""
+        with self.cursor() as cursor:
+            self._lock_owner(cursor, job)
+            cursor.execute("""UPDATE quant_analysis_job SET run_input=%s
+                WHERE job_id=%s AND run_input IS NULL""", (canonical(value), job["job_id"]))
+
+    def run_input(self, owner: str, job_id: str) -> dict | None:
+        """读取有权限的原始计算输入，用于证据重放。"""
+        with self.cursor() as cursor:
+            cursor.execute("""SELECT run_input FROM quant_analysis_job WHERE job_id=%s
+                AND owner_id IN (%s,'SYSTEM') AND status='SUCCEEDED'""", (job_id, owner))
+            row = cursor.fetchone()
+            return json.loads(row["run_input"]) if row and row["run_input"] else None
 
     def finish(self, job: dict, quality: str | None, result: dict | None,
                rows: dict[str, list[dict]], error: str | None = None, *, followup: tuple | None = None) -> None:
@@ -429,7 +504,7 @@ class MySQLStore:
                         row["content_hash"], json.loads(row["body"]))
 
     def evidence_ids(self, owner: str, job_id: str) -> list[int]:
-        """从可见归档读取整份证据清单，兼容日级引用和批次引用。"""
+        """从可见归档读取新任务统一保存的证据批次。"""
         ids = set()
         with self.cursor() as cursor:
             cursor.execute("""SELECT r.body FROM quant_analysis_row AS r
@@ -438,9 +513,7 @@ class MySQLStore:
                 (job_id, owner))
             for row in cursor:
                 item = json.loads(row["body"])
-                ids.update(item.get("revisionIds", ()))
-                if "revisionId" in item:
-                    ids.add(item["revisionId"])
+                ids.update(item["revisionIds"])
         return sorted(ids)
 
     def pinned(self, revision_ids: list[int]) -> PinnedSeries:
@@ -497,18 +570,25 @@ class MySQLStore:
                     ]
         return missing
 
-    def revision_available(self, revision_ids: list[int]) -> bool:
-        """检查报告引用的原始版本仍全部在留存窗口内。"""
-        if not revision_ids:
-            return True
+    def missing_adjustments(self, symbols: list[str], start: str, end: str) -> dict[str, tuple[str, ...]]:
+        """列出实际首根日线仍缺有效锚点的股票复权序列。"""
+        parameters = ",".join(["%s"] * len(symbols))
         with self.cursor() as cursor:
-            for offset in range(0, len(revision_ids), 500):
-                values = revision_ids[offset:offset + 500]
-                placeholders = ",".join(["%s"] * len(values))
-                cursor.execute(f"SELECT COUNT(*) AS total FROM quant_data_revision WHERE id IN ({placeholders})", values)
-                if cursor.fetchone()["total"] != len(set(values)):
-                    return False
-        return True
+            cursor.execute(f"""WITH first_bars AS (
+                SELECT symbol, MIN(trade_date) AS first_date FROM quant_data_revision
+                WHERE asset_type='STOCK' AND series='DAILY' AND symbol IN ({parameters})
+                    AND trade_date BETWEEN %s AND %s AND available_time<=UTC_TIMESTAMP(6)
+                GROUP BY symbol
+            )
+            SELECT DISTINCT factor.symbol, factor.series FROM quant_data_revision factor
+                LEFT JOIN first_bars ON first_bars.symbol=factor.symbol
+                WHERE factor.asset_type='STOCK' AND factor.series IN ('QFQ','HFQ')
+                  AND factor.symbol IN ({parameters})
+                  AND factor.trade_date<=COALESCE(first_bars.first_date,%s)
+                  AND factor.available_time<=UTC_TIMESTAMP(6)""",
+                (*symbols, start, end, *symbols, start))
+            present = {(row["symbol"], row["series"].lower()) for row in cursor.fetchall()}
+        return {symbol: tuple(basis for basis in ("qfq", "hfq") if (symbol, basis) not in present) for symbol in symbols}
 
     def prune(self, boundary: date) -> bool:
         """分批清理过期数据和任务，保留每个复权序列窗口前的最后生效日。"""
@@ -531,6 +611,13 @@ class PinnedSeries:
 
     def __init__(self, indexed: dict[tuple, list[Revision]]) -> None:
         self.indexed = indexed
+
+    def factor_series_batch(self, kind: str, symbols: list[str], start: str, end: str,
+                            visible: datetime) -> dict[tuple[str, str], list[Revision]]:
+        """提供与在线计算相同的输入形状和日期筛选。"""
+        return {(name, symbol): self.series(name, kind, symbol, first, end, visible, anchor=anchor)
+                for symbol in symbols for name, first, anchor in (
+                    ("DAILY", start, False), ("QFQ", start, True), ("STATUS", end, False))}
 
     def series(self, series: str, kind: str, symbol: str, start: str, end: str,
                visible: datetime, *, anchor: bool = False):
