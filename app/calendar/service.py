@@ -39,7 +39,7 @@ class AkShareCalendarSource:
         self.executor = executor if executor is not None else SourceExecutor.configured(timeout_seconds, lane="calendar", mode=mode)
 
     def dates(self) -> list[str]:
-        frame = self.executor.call(SourceCall("tool_trade_date_hist_sina", "sina", {},
+        frame = self.executor.call(SourceCall("calendar_trade_date_hist_sina", "sina", {},
             self.timeout_seconds+12, ("finance.sina.com.cn",), mode=self.mode))
         return [str(value) for value in frame["trade_date"]] if hasattr(frame,"columns") else [str(row["trade_date"]) for row in frame]
 
@@ -65,7 +65,7 @@ def normalize_dates(values: list[Any], refreshed_at: datetime) -> dict[str, Any]
         raise ValueError("交易日历无当年可用日期")
     return {
         "schemaVersion": 1,
-        "source": "AKShare.tool_trade_date_hist_sina",
+        "source": "AKShare.calendar_trade_date_hist_sina",
         "year": target_year,
         "refreshedAt": refreshed_at.astimezone(SHANGHAI).isoformat(timespec="seconds"),
         "firstDate": unique[0], "lastDate": unique[-1], "dates": unique,
@@ -75,7 +75,7 @@ def normalize_dates(values: list[Any], refreshed_at: datetime) -> dict[str, Any]
 def _valid_cache(payload: Any) -> bool:
     if not isinstance(payload, dict) or payload.get("schemaVersion") != 1:
         return False
-    if payload.get("source") != "AKShare.tool_trade_date_hist_sina":
+    if payload.get("source") != "AKShare.calendar_trade_date_hist_sina":
         return False
     year = payload.get("year")
     if not isinstance(year, int) or isinstance(year, bool):

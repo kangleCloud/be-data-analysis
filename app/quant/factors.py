@@ -11,7 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-FACTOR_VERSION = "1.1.0"
+FACTOR_VERSION = "1.2.0"
 
 
 def _time(value: str) -> datetime:
@@ -57,7 +57,10 @@ def _series(rows: list[dict[str, Any]], cutoff: datetime) -> list[dict[str, Any]
         if previous is not None and previous["time"] == stamp:
             raise ValueError("行情时间重复")
         if previous is None or stamp > previous["time"]:
-            result[stamp.date()] = {"time": stamp, "close": close, "amount": amount, "volume": volume}
+            result[stamp.date()] = {
+                "time": stamp, "close": close, "amount": amount, "volume": volume,
+                **{field: _number(row.get(field)) for field in ("open", "high", "low")},
+            }
     return [result[day] for day in sorted(result)]
 
 
@@ -76,6 +79,27 @@ def _continuous(rows: list[dict[str, Any]], calendar: list[date]) -> list[dict[s
             break
         tail.append(by_date[day])
     return list(reversed(tail))
+
+
+def _yang_zhang(rows: list[dict[str, Any]], window: int) -> float | None:
+    """以连续 OHLC 和上一收盘价估计日尺度 Yang–Zhang 波动率。"""
+    if len(rows) <= window:
+        return None
+    overnight, intraday, range_variance = [], [], []
+    for previous, row in zip(rows[-window - 1:-1], rows[-window:]):
+        opened, closed = row["open"], row["close"]
+        high, low = row["high"], row["low"]
+        if (opened is None or high is None or low is None
+                or not 0 < low <= min(opened, closed) <= max(opened, closed) <= high):
+            return None
+        # 取对数差以避免极端输入的价格比溢出。
+        o, c, h, l = (math.log(value) for value in (opened, closed, high, low))
+        overnight.append(o - math.log(previous["close"]))
+        intraday.append(c - o)
+        range_variance.append((h - o) * (h - c) + (l - o) * (l - c))
+    weight = .34 / (1.34 + (window + 1) / (window - 1))
+    return math.sqrt(statistics.variance(overnight) + weight * statistics.variance(intraday)
+                     + (1 - weight) * statistics.fmean(range_variance))
 
 
 def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], cutoff: datetime) -> dict[str, Any]:
@@ -99,6 +123,7 @@ def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], cutoff
     for n in (20, 60):
         daily_returns = [prices[i] / prices[i - 1] - 1 for i in range(max(1, len(prices) - n), len(prices))]
         factors[f"volatility_{n}d"] = _factor(statistics.stdev(daily_returns) if len(daily_returns) == n else None)
+        factors[f"yang_zhang_{n}d"] = _factor(_yang_zhang(rows, n))
         factors[f"drawdown_{n}d"] = _factor(prices[-1] / max(prices[-n:]) - 1 if len(prices) >= n else None)
     amounts = [row["amount"] for row in rows[-20:]]
     factors["amount_20d"] = _factor(statistics.fmean(amounts) if len(amounts) == 20 and all(v is not None for v in amounts) else None)
@@ -129,6 +154,7 @@ def definitions() -> list[dict[str, Any]]:
         add(f"relative_{n}d", "return_n[t]-benchmark_return_n[t]", n)
     for n in (20, 60):
         add(f"volatility_{n}d", "sample_std(daily_return[t-n+1:t])", n)
+        add(f"yang_zhang_{n}d", "sqrt(var(log(O/C_prev))+k*var(log(C/O))+(1-k)*mean(RS)); k=0.34/(1.34+(n+1)/(n-1))", n)
         add(f"drawdown_{n}d", "close[t]/max(close[t-n+1:t])-1", n)
     add("amount_20d", "mean(amount[t-19:t])", 20)
     add("zero_amount_days_20d", "count(amount[t-19:t]==0)", 20)
@@ -251,76 +277,3 @@ def score_groups(output: list[dict[str, Any]]) -> None:
         for name, score in item["scores"].items():
             if score["score"] is not None:
                 score["rank"] = bisect_left(ranked_scores[(item["assetType"], item["group"], name)], -score["score"]) + 1
-
-
-def calculate_raw(request: dict[str, Any]) -> dict[str, Any]:
-    """分批计算因子，不进行分批排名。"""
-    batch_id = request.get("batchId")
-    if not isinstance(batch_id, str) or not batch_id.strip():
-        raise ValueError("缺少批次标识")
-    result = calculate(request, ranked=False)
-    result.pop("factorDefinitions")
-    result["batchId"] = batch_id
-    for item in result["items"]:
-        item.pop("scores")
-        item["factors"] = {name: value["value"] for name, value in item["factors"].items()}
-    return result
-
-
-def rank(request: dict[str, Any]) -> dict[str, Any]:
-    """核验完整清单及批次血缘后对完整可比池进行排名。"""
-    batches = request.get("batches")
-    expected_batches = request.get("expectedBatchIds")
-    universe = request.get("expectedUniverse")
-    offset, limit = request.get("offset", 0), request.get("limit", 200)
-    if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= 500:
-        raise ValueError("分页参数无效")
-    if not isinstance(batches, list) or not batches or not isinstance(expected_batches, list) or not isinstance(universe, list) or not universe:
-        raise ValueError("缺少批次或完整证券清单")
-    if any(not isinstance(i, str) or not i for i in expected_batches) or len(set(expected_batches)) != len(expected_batches):
-        raise ValueError("预期批次标识无效")
-    batch_ids = [batch["batchId"] for batch in batches]
-    if len(set(batch_ids)) != len(batch_ids) or set(batch_ids) != set(expected_batches):
-        raise ValueError("批次与预期清单不一致")
-    first = batches[0]
-    metadata = (first["asOf"], first["signalAt"], first["dataVersion"], first["factorVersion"], first["calendarHash"])
-    if first["factorVersion"] != FACTOR_VERSION or any(tuple(batch[key] for key in ("asOf", "signalAt", "dataVersion", "factorVersion", "calendarHash")) != metadata for batch in batches):
-        raise ValueError("批次日期、时间或版本不一致")
-    if not isinstance(metadata[4], str) or len(metadata[4]) != 64 or any(c not in "0123456789abcdef" for c in metadata[4]):
-        raise ValueError("交易日历版本无效")
-    close, signal = _time(metadata[0]), _time(metadata[1])
-    if len(metadata[0]) != 10 or len(metadata[1]) <= 10 or signal.date() != close.date() or signal <= close or signal > datetime.now(SHANGHAI):
-        raise ValueError("因子信号时间无效")
-    if not isinstance(metadata[2], str) or not metadata[2].strip():
-        raise ValueError("数据版本无效")
-    expected = [(row["assetType"], row["symbol"], row["group"]) for row in universe]
-    if len(set(expected)) != len(expected) or len({(row[0], row[1]) for row in expected}) != len(expected):
-        raise ValueError("证券清单重复")
-    allowed_names = {item["name"] for item in definitions()}
-    items = []
-    for batch in batches:
-        for original in batch["items"]:
-            kind, symbol, group = original["assetType"], original["symbol"], original["group"]
-            if kind not in {"STOCK", "ETF"} or not isinstance(symbol, str) or not isinstance(group, str) or not group:
-                raise ValueError("证券信息无效")
-            if original.get("quality") not in {"CALLER_ASSERTED", "UNVERIFIED"} or not isinstance(original.get("factors"), dict):
-                raise ValueError("因子质量状态无效")
-            values = original["factors"]
-            if set(values) - allowed_names or (original["quality"] == "UNVERIFIED" and values):
-                raise ValueError("因子名称或质量状态无效")
-            converted = {}
-            for key, value in values.items():
-                number = _number(value)
-                if value is not None and number is None:
-                    raise ValueError("因子数值无效")
-                converted[key] = _factor(number)
-            items.append({"symbol": symbol, "assetType": kind, "group": group, "quality": original["quality"], "factors": converted, "scores": {}})
-    actual = [(row["assetType"], row["symbol"], row["group"]) for row in items]
-    if len(set(actual)) != len(actual) or len({(row[0], row[1]) for row in actual}) != len(actual) or set(actual) != set(expected):
-        raise ValueError("证券池与预期清单不一致")
-    score_groups(items)
-    return {"asOf": metadata[0], "signalAt": metadata[1], "dataVersion": metadata[2], "factorVersion": metadata[3], "calendarHash": metadata[4],
-            "sourceBatchIds": batch_ids, "computedAt": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
-            "quality": {"status": "LIMITED", "reasons": ["输入连续性、证券资格及历史可见性由调用方声明，未经本服务独立核验"]},
-            "factorDefinitions": definitions(), "total": len(items), "offset": offset, "limit": limit,
-            "hasMore": offset + limit < len(items), "items": items[offset:offset + limit]}

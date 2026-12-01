@@ -7,8 +7,8 @@ if __name__ == "__main__" and not __package__:
 # 新浪指数
 # import akshare as ak
 #
-# stock_zh_index_spot_sina_df = ak.stock_zh_index_spot_sina()
-# print(stock_zh_index_spot_sina_df)
+# index_zh_spot_sina_df = ak.index_zh_spot_sina()
+# print(index_zh_spot_sina_df)
 
 # 基金实时行情-新浪
 # import akshare as ak
@@ -27,12 +27,6 @@ if __name__ == "__main__" and not __package__:
 #
 # fund_portfolio_hold_em_df = ak.fund_portfolio_hold_em(symbol="588000", date="2026")
 # print(fund_portfolio_hold_em_df)
-
-# 同花顺-个股资金流
-# import akshare as ak
-#
-# stock_fund_flow_individual_df = ak.stock_fund_flow_individual(symbol="即时")
-# print(stock_fund_flow_individual_df)
 
 # 同花顺个股资金服务端筛选演示：导入无网络，仅显式运行下面命令才请求一页基线。
 # python -m app.demo --code 601991 --no-proxy

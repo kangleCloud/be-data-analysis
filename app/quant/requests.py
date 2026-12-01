@@ -54,18 +54,23 @@ def _range(value: Any, now: datetime) -> tuple[str, str]:
     return start, end
 
 
-def _group(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("缺少可比组")
-    return value.strip()
-
-
 def _scope(asset_type: Any, group: Any) -> dict:
     if asset_type in (None, "STOCK") and group in (None, "MAIN"):
         return {"assetType": "STOCK", "group": "MAIN"}
     if asset_type == "ETF" and isinstance(group, str) and group in ETF_GROUPS:
         return {"assetType": "ETF", "group": group}
     raise ValueError("股票仅支持沪深主板；ETF 研究必须选择支持的类别")
+
+
+def backtest_options_for(asset_type: str, group: str, start: str, end: str,
+                         keyword: str, now: datetime) -> tuple:
+    """验证回测证据目录查询，与任务使用同一资产范围及留存窗口。"""
+    scope = _scope(asset_type, group)
+    start, end = _range({"startDate": start, "endDate": end}, now)
+    keyword = keyword.strip()
+    if keyword and not re.fullmatch(r"[0-9]{1,6}", keyword):
+        raise ValueError("搜索词应为一至六位证券代码")
+    return scope["assetType"], scope["group"], start, end, keyword
 
 
 def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> dict:
@@ -81,16 +86,25 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
         data_type = parameters.get("dataType")
         asset_type, symbol = parameters.get("assetType"), parameters.get("symbol")
         if data_type == "DAILY":
+            mode = parameters.get("mode", "FILL_GAPS")
+            if mode not in ("FILL_GAPS", "RECHECK"):
+                raise ValueError("日线采集模式仅支持 FILL_GAPS 或 RECHECK")
+            # 指数日线没有可比组，必须显式给出证券代码。
+            if asset_type == "INDEX" and symbol is None:
+                raise ValueError("指数日线必须指定证券代码")
             if symbol is not None:
                 validate_symbol(asset_type, symbol)
             scope = ({"assetType": asset_type, "symbol": symbol} if symbol is not None
                      else _scope(asset_type, parameters.get("group")))
+            # 开始与结束日期必须成对出现，或同时省略由工作首次领取时决定。
+            if ("startDate" in parameters) != ("endDate" in parameters):
+                raise ValueError("开始日期与结束日期必须成对提供")
             date_args = {key: parameters[key] for key in ("startDate", "endDate") if key in parameters}
             if date_args:
                 start, end = _range(date_args, now)
                 date_args = {"startDate": start, "endDate": end}
             # 隐含日期由工作首次领取时决定，重试不随提交时间变化。
-            return {"dataType": data_type, **scope, **date_args}
+            return {"dataType": data_type, "mode": mode, **scope, **date_args}
         if data_type not in ("MINUTE", "TRADES") or asset_type != "STOCK":
             raise ValueError("分钟或成交明细仅支持指定股票")
         validate_symbol(asset_type, symbol)
@@ -115,7 +129,21 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
         asset_type, strategy = parameters.get("assetType"), parameters.get("strategy")
         if asset_type not in ("STOCK", "ETF") or strategy not in STRATEGIES:
             raise ValueError("回测仅支持单一资产类型和策略")
-        result = {"assetType": asset_type, "group": _group(parameters.get("group")), "strategy": strategy}
+        result = {**_scope(asset_type, parameters.get("group")), "strategy": strategy}
+        source_selected = "sourceJobId" in parameters
+        if source_selected == ("symbols" in parameters):
+            raise ValueError("必须选择已归档的研究任务或自行选择证券")
+        if source_selected:
+            result["sourceJobId"] = uuid_text(parameters["sourceJobId"])
+        else:
+            symbols = parameters["symbols"]
+            if not isinstance(symbols, list) or not symbols:
+                raise ValueError("至少选择一只证券")
+            for symbol in symbols:
+                validate_symbol(asset_type, symbol)
+            if len(symbols) != len(set(symbols)):
+                raise ValueError("回测证券不能重复")
+            result["symbols"] = sorted(symbols)
         last = None
         for phase in PHASES:
             start, end = _range(parameters.get(phase), now)

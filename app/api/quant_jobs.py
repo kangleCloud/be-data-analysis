@@ -4,26 +4,20 @@ from typing import Annotated, Any
 import hmac
 import logging
 import re
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
 from app.quant.history import SHANGHAI
-from app.quant.requests import KINDS, SECTIONS, STATUSES, STRATEGIES, owner_text, parameters_for, uuid_text
+from app.quant.requests import (
+    KINDS, SECTIONS, STATUSES, STRATEGIES, backtest_options_for, owner_text, parameters_for, uuid_text,
+)
 from app.quant.research import supports_replay
 from app.quant.store import ConflictError, three_year_boundary
 from app.quant.universe import ETF_GROUPS
-from datetime import datetime
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
-
-
-def _summary(job: dict) -> dict:
-    result = job.get("result")
-    if not result or not result.get("runInput"):
-        return job
-    inputs = {key: value for key, value in result["runInput"].items() if key != "pool"}
-    return {**job, "result": {**result, "runInput": inputs}}
 
 
 def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
@@ -72,14 +66,24 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
         owner, _ = identity(ownerId)
         if kind is not None and kind not in KINDS or status is not None and status not in STATUSES:
             raise HTTPException(422, "任务类型或状态筛选无效")
-        page = db(store.list, owner, pageNum, pageSize, kind, status)
-        return {**page, "list": [_summary(job) for job in page["list"]]}
+        return db(store.list, owner, pageNum, pageSize, kind, status)
 
     @router.get("/universe", summary="查看研究支持的 ETF 类别", dependencies=[Depends(authorize)])
     def universe_options(ownerId: str | None = None) -> dict:
         if ownerId is not None:
             identity(ownerId)
         return {"etfGroups": [{"value": value, "label": label} for value, label in ETF_GROUPS.items()]}
+
+    @router.get("/backtest-options", summary="分页查询可回测证券", dependencies=[Depends(authorize)])
+    def backtest_options(ownerId: str, assetType: str, group: str, startDate: str, endDate: str,
+                         keyword: str = "", pageNum: Annotated[int, Query(ge=1)] = 1,
+                         pageSize: Annotated[int, Query(ge=1, le=100)] = 20) -> dict:
+        identity(ownerId)
+        try:
+            scope = backtest_options_for(assetType, group, startDate, endDate, keyword, datetime.now(SHANGHAI))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return db(store.backtest_options, *scope, pageNum, pageSize)
 
     @router.get("/{job_id}", summary="读取量化任务状态及摘要", dependencies=[Depends(authorize)])
     def detail(job_id: str, ownerId: str) -> dict:
@@ -91,14 +95,9 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             saved = result["result"]
             # 仅对本来可重放的结果标记是否仍可重放；无结果或版本不兼容的任务不标记，避免被误解为输入到期。
             if supports_replay(result["kind"], saved):
-                if saved.get("replayDataFrom"):
-                    boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
-                    available = saved["replayDataFrom"] >= boundary
-                else:
-                    ids = db(store.evidence_ids, owner, job)
-                    available = bool(ids) and db(store.revision_available, ids)
-                saved["replayable"] = available
-        return _summary(result)
+                boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
+                saved["replayable"] = saved["replayDataFrom"] >= boundary
+        return result
 
     @router.get("/{job_id}/rows", summary="分页查看原始行情或量化结果明细", dependencies=[Depends(authorize)])
     def rows(job_id: str, ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,

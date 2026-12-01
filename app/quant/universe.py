@@ -1,6 +1,6 @@
 """在研究日收盘后构建证券池，并区分已核验状态和数据缺口。"""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, time
 import logging
 from math import isfinite
@@ -42,6 +42,49 @@ class UniverseSnapshot:
     sources: tuple[str, ...]
     observed_at: datetime
     issues: tuple[str, ...]
+
+    def archive(self, collection_job_id: str | None = None) -> dict:
+        """序列化采集和导入共用的证券池证据。"""
+        return {
+            "collectionJobId": collection_job_id,
+            "tradeDate": self.trade_date,
+            "instruments": [asdict(item) for item in self.instruments],
+            "statuses": [[*key, value] for key, value in sorted(self.statuses.items())],
+            "reasons": [[*key, value] for key, value in sorted(self.reasons.items())],
+            "pendingTraded": [list(key) for key in sorted(self.pending_traded)],
+            "sources": list(self.sources),
+            "issues": list(self.issues),
+        }
+
+
+def verified_universe(day: str, asset_type: str, body: Any, source: str, available_at: datetime) -> UniverseSnapshot:
+    """用同一研究日可核验的完整成员范围复原历史证券池。"""
+    if not isinstance(body, dict) or body.get("complete") is not True:
+        raise ValueError("历史证券池需要明确声明成员完整")
+    group, members = body.get("group"), body.get("members")
+    if not (asset_type == "STOCK" and group == STOCK_GROUP
+            or asset_type == "ETF" and isinstance(group, str) and group in ETF_GROUPS):
+        raise ValueError("历史证券池资产类型或可比组无效")
+    if not isinstance(members, list) or not members:
+        raise ValueError("历史证券池必须提供证券成员及其基准")
+    instruments, benchmarks, seen = [], set(), set()
+    for row in members:
+        if not isinstance(row, dict):
+            raise ValueError("历史证券池成员必须为对象")
+        symbol, benchmark = row.get("symbol"), row.get("benchmark")
+        validate_symbol(asset_type, symbol)
+        validate_symbol("INDEX", benchmark)
+        if asset_type == "STOCK" and benchmark != STOCK_BENCHMARK:
+            raise ValueError("沪深主板证券池的基准须为 sh000300")
+        if symbol in seen:
+            raise ValueError("历史证券池证券代码重复")
+        seen.add(symbol)
+        benchmarks.add(benchmark)
+        instruments.append(Instrument(asset_type, symbol, group, benchmark))
+    instruments.sort(key=lambda item: item.symbol)
+    instruments.extend(Instrument("INDEX", symbol) for symbol in sorted(benchmarks))
+    # 证券池成员与上市、风警和停牌证据分别导入。
+    return UniverseSnapshot(day, tuple(instruments), {}, {}, frozenset(), (source,), available_at, ())
 
 
 def _field_date(value: Any) -> str:

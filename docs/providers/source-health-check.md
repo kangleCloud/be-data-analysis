@@ -4,7 +4,7 @@
 
 ## 先区分接口说明、源验证和完整刷新
 
-本说明按项目固定 **AKShare 1.20.25** 的安装源码与当前 Provider 核对，本文原有实时监控与现时资料路径包含 **13 个唯一函数、14 种参数调用组合**。新增新浪量化来源的静态检查参见 `python -m app sources --json` 和 [盘后量化工作台](../quant/research-workbench.md)。上海字典的主板/科创板是同一函数的两个参数组合；ETF 字典和交易报价共用 `fund_etf_category_sina(symbol="ETF基金")`，不重复计数。一次函数调用可能先建会话、取页数或遍历多页，不能按一次 HTTP 请求估算耗时。
+本说明按项目固定 **AKShare 1.20.70** 的安装源码与当前 Provider 核对，本文原有实时监控与现时资料路径包含 **13 个唯一函数、14 种参数调用组合**。新增新浪量化来源的静态检查参见 `python -m app sources --json` 和 [盘后量化工作台](../quant/research-workbench.md)。上海字典的主板/科创板是同一函数的两个参数组合；ETF 字典和交易报价共用 `fund_etf_category_sina(symbol="ETF基金")`，不重复计数。一次函数调用可能先建会话、取页数或遍历多页，不能按一次 HTTP 请求估算耗时。
 
 本轮没有真实请求源站，所有源的验证状态均为 **NOT_CHECKED（未检查）**。静态说明保存在 `app/providers/catalog.py`，不参与业务路由或采集参数选择。查看说明不会读取 `.env.dev/.env.prod`、创建 Redis 客户端、导入 AKShare 或调用源接口：
 
@@ -319,7 +319,7 @@ print(json.dumps(record, ensure_ascii=False, indent=2))
 PY
 ```
 
-`python`是本次诊断解释器，`/proc/1/exe`和`/proc/1/cwd`是容器PID1的实际解释器/启动目录；若PID1是supervisor而非业务进程，应在已确认的业务PID核对同样两项，不打印完整命令行。当前Dockerfile/Compose使用`exec python -m app serve`。核对AKShare应为1.20.25，部署目录应与`appDirectory`一致。文件哈希可与准备部署的同版本文件对照；容器磁盘代码与长期运行进程的已加载代码也可能不同，不能只看宿主机仓库更新。
+`python`是本次诊断解释器，`/proc/1/exe`和`/proc/1/cwd`是容器PID1的实际解释器/启动目录；若PID1是supervisor而非业务进程，应在已确认的业务PID核对同样两项，不打印完整命令行。当前Dockerfile/Compose使用`exec python -m app serve`。核对AKShare应为1.20.70，部署目录应与`appDirectory`一致。文件哈希可与准备部署的同版本文件对照；容器磁盘代码与长期运行进程的已加载代码也可能不同，不能只看宿主机仓库更新。
 
 ### 2. 仅查看保护键TTL
 
@@ -396,9 +396,9 @@ Provider日志包含`phase=source/validate`、`combination`、`group`、`functio
 
 `app/demo.py`直接脚本入口在第三方导入前把app搜索目录调整为仓库根目录，避免业务包app/calendar遮蔽标准库calendar。后续建议使用`.venv/bin/python -m app.demo`；`.venv/bin/python app/demo.py`也保留支持。启动验证截取安全路径处理后，在全新子进程导入真实AKShare/pandas，确认calendar.day_abbr来自标准库；未执行演示中实际报价调用，不检查或输出演示Token。
 
-## AKShare 1.20.25 升级验证（2026-11-04）
+## AKShare 1.20.25 升级验证（2026-11-04，历史记录）
 
-当前 requirements 固定 `akshare==1.20.25`。本地已安装同版，`pip check` 无依赖冲突；当前 Provider、静态源清单与即时资金版本保护同步到此版本，仅支持这一审计版本。
+当前 requirements 固定 `akshare==1.20.70`；本小节为 1.20.25 的历史验证记录，保留作为版本演进依据。1.20.70 的适配与函数改名见下节。
 
 - 雪球 `stock_individual_spot_xq`、`stock_individual_basic_info_xq` 和蛋卷 `fund_individual_detail_hold_xq` 均已移除函数级 `timeout`，Provider 不再传入该参数。实际 HTTP 继续经过 `controlled_http`，新版统一 HTTP 默认 `(10, 60)` 仍被现有连接最多5秒、读取 `SOURCE_TIMEOUT_SECONDS` 与剩余预算收紧，更短限制保留。
 - 同花顺签名模块迁移到 `akshare.stock.flow.stock_fund_flow`。预取仍复用原 `ths.js` 和 MiniRacer，成功或失败均关闭自建签名上下文。精确路径、稳定代码倒序、两页窗口、两条线程独占Session、无额外配额串行及完整性校验保持。
@@ -416,6 +416,16 @@ git diff --check
 ```
 
 测试均使用模拟HTTP与Redis，不读取私有配置；日历压缩JS输入使用mock，原日期表转换执行真实函数；同花顺解析测试使用mock签名，另以真实JS引擎和包内 `ths.js` 验证签名生成。未访问真实源、未构建生产镜像、未核验Linux运行环境、未提交或部署。生产仍使用Python3.12，需核对新版mini-racer要求的glibc≥2.27，说明见[原生部署](../deployment/native-systemd-deployment.md)。历史1.19.1验证记录保留如下，不作为当前版本验证结果。
+
+## AKShare 1.20.70 升级验证（本轮）
+
+当前 requirements 固定 `akshare==1.20.70` 与 `akquant==0.4.7`。1.20.70 对部分函数做了重命名（见包内 `data/renames.json`），本仓库 Provider 与静态源清单已同步到新名，参数与返回列口径不变，仍只支持这一审计版本：
+
+- 新浪日线：`stock_zh_a_daily` → `stock_zh_a_hist_sina`（`period="daily"` 缺省，`adjust` 支持 `qfq-factor`/`hfq-factor`）；指数日线 `stock_zh_index_daily` → `index_zh_daily_sina`；分钟 `stock_zh_a_minute` → `stock_zh_a_hist_min_sina`；实时股票列表 `stock_zh_a_spot` → `stock_zh_a_spot_sina`；核心指数 `stock_zh_index_spot_sina` → `index_zh_spot_sina`；交易日历 `tool_trade_date_hist_sina` → `calendar_trade_date_hist_sina`。
+- 同花顺资金：`stock_fund_flow_individual` → `stock_fund_flow_individual_ths`、`stock_fund_flow_industry` → `stock_fund_flow_industry_ths`、`stock_fund_flow_concept` → `stock_fund_flow_concept_ths`。精确即时资金路径的 URL（`/funds/ggzjl/field/{code,zdf}/order/desc/page/{page}/ajax/1/free/1/`）、`ths.js`/MiniRacer 签名与分页审计保持不变；`ths_parallel` 版本保护同步到 `1.20.70`。
+- ETF 历史/列表、成交明细、交易所字典、雪球与蛋卷函数名未变，保持原契约。
+
+离线验证使用模拟 DataFrame 经既有标准化函数核对，未访问真实源站；真实源健康、生产镜像与性能仍未实测。
 
 ## 历史记录：2026-10-14 AKShare 1.19.1 基线
 

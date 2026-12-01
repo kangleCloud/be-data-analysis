@@ -14,7 +14,7 @@ PAGE = re.compile(r'^/funds/ggzjl/field/(zdf|code)/order/desc/page/(\d+)/ajax/1/
 
 class IndividualPaging:
     def __init__(self, call):
-        self.enabled = call.function == 'stock_fund_flow_individual' and call.parameters.get('symbol') == '即时'
+        self.enabled = call.function == 'stock_fund_flow_individual_ths' and call.parameters.get('symbol') == '即时'
         self.total, self.next_page, self.last_code = None, 1, None
         self.codes, self.row_count = set(), 0
         self.metrics_lock = threading.Lock()

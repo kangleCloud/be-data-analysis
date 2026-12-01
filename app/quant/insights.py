@@ -8,6 +8,7 @@ import requests
 from app.quant.store import canonical
 
 URL = "https://api.deepseek.com/chat/completions"
+YANG_ZHANG_FACTORS = {"yang_zhang_20d", "yang_zhang_60d"}
 
 
 class InsightError(RuntimeError):
@@ -83,7 +84,7 @@ def saved_evidence(store: Any, owner: str, source: dict, symbol: str | None) -> 
     summary_keys = ("dataType", "tradeDate", "asOf", "startDate", "endDate", "rowCount", "dataVersion",
                     "coverageFrom", "coverageTo", "lowPrice", "highPrice", "intervalReturn", "factorVersion",
                     "universeCount", "verifiedCount", "insufficientDataCount", "eligibleCount", "candidateCount",
-                    "phases", "reasons")
+                    "backtestVersion", "phases", "reasons")
     result = [{key: original[key] for key in summary_keys if key in original}]
     if source["kind"] == "RESEARCH":
         # 按照分页同组排名顺序取头部；按标的查询时扫描直到找到对应证据。
@@ -103,6 +104,11 @@ def saved_evidence(store: Any, owner: str, source: dict, symbol: str | None) -> 
         if symbol and not chosen:
             raise InsightError("结果没有指定标的的已保存证据")
         result.extend(chosen)
+        for code in dict.fromkeys(item["symbol"] for item in chosen):
+            factors = store.rows(owner, source["jobId"], "factors", 1, 100, symbol=code)
+            result.extend({key: item.get(key) for key in ("symbol", "factor", "value", "status")}
+                          | {"unit": "dailyFraction"} for item in factors["list"]
+                          if item["factor"] in YANG_ZHANG_FACTORS)
     elif symbol is not None:
         raise InsightError("指定标的解读需选择选股研究结果")
     return [{"id": f"E{index}", **item} for index, item in enumerate(result, 1)]

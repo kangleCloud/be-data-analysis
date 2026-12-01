@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS quant_analysis_job (
     status VARCHAR(10) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     request_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     parameters JSON NOT NULL,
+    run_input JSON NULL COMMENT '计算任务固定的证券池、参数和信号输入',
     quality VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NULL,
     result JSON NULL,
     error VARCHAR(255) NULL,

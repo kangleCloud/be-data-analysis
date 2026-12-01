@@ -9,7 +9,7 @@ Redis DB 2 的 `stock:calendar:v1:trading-days` 是唯一的交易日历缓存�
 ```json
 {
   "schemaVersion": 1,
-  "source": "AKShare.tool_trade_date_hist_sina",
+  "source": "AKShare.calendar_trade_date_hist_sina",
   "year": 2026,
   "refreshedAt": "2026-10-01T00:10:00+08:00",
   "firstDate": "2026-01-02",

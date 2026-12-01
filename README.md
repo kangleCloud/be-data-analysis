@@ -6,13 +6,13 @@ AKShare 市场数据采集程序。每轮采集同花顺行业、概念与个股
 
 ## 当前实现与归档记录
 
-工作树已实现AKShare1.20.25、四个独立120秒周期、完整市场四候选资金优先、两页滑动窗口及同批资金发布；实现说明不代表生产已部署。
+工作树已实现AKShare1.20.70、四个独立120秒周期、完整市场四候选资金优先、两页滑动窗口及同批资金发布；实现说明不代表生产已部署。
 
 2026-10-14已交付155项临时离线模拟通过记录，覆盖13函数/14调用组合、当时原函数解析与映射、分页/连接/配额/回收、事务/历史保护、雪球诊断和demo安全启动；该归档轮次未重新运行这些业务测试。真实源健康、生产性能和生产部署未实测。相关SQL为“用户确认已执行，非本轮独立数据库核验”，不再列为未执行待办。
 
 详细契约、业务、运维和验证证据由[根归档](../docs/releases/v1.0.0.md)维护。本仓库现行说明入口：[市场快照](docs/market/market-snapshot-v1.md)、[个股监控](docs/stock_monitor/stock-monitor-v1.md)、[交易日历与任务](docs/calendar/trading-calendar-jobs-v1.md)、[指数与ETF](docs/etf_monitor/index-etf-sources-v1.md)、[调度与并发](docs/runtime/sampling-scheduling.md)、[原生部署](docs/deployment/native-systemd-deployment.md)、[源依赖与诊断](docs/providers/source-health-check.md)。
 
-2026-11-04完成AKShare 1.20.25配套适配，75项离线回归通过，覆盖全部13函数/14调用组合及现有雪球回归；详情见[升级验证记录](docs/providers/source-health-check.md#akshare-12025-升级验证2026-11-04)。当前结果不代表生产源站连通性或镜像构建已验收。
+2026-11-04完成AKShare 1.20.25配套适配（历史记录）；本轮升级到AKShare 1.20.70与akquant 0.4.7，函数改名与适配见[升级验证记录](docs/providers/source-health-check.md#akshare-12070-升级验证本轮)。当前结果不代表生产源站连通性或镜像构建已验收。
 
 ## 部署方式
 
@@ -22,7 +22,7 @@ AKShare 市场数据采集程序。每轮采集同花顺行业、概念与个股
 ## 环境
 
 - Python 3.12
-- AKShare 固定 `1.20.25`；资金精确分页只支持此审计版本，其他版本拒绝适配
+- AKShare 固定 `1.20.70`；资金精确分页只支持此审计版本，其他版本拒绝适配
 - Redis，需与 `be-data-stock` 连接同一个实例和 DB 2
 - 本地开发与测试：`pip install -r requirements-dev.txt`；生产镜像只安装 `requirements.txt` 中的运行依赖
 - 配置参考 `.env.example`。本地默认读取被 Git 忽略的 `.env.dev`；`APP_ENV=prod` 选择 `.env.prod`。运行时环境变量覆盖文件配置，文件中的密码不作变量展开
@@ -55,7 +55,7 @@ python -m app serve --config dev
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-使用 `.env.prod` 在本机启动时，运行以下命令。日常采集与研究使用自动生成的沪深主板证券池，`QUANT_RESEARCH_POOL` 可留空；只有成组回测或研究部署日期之前、当天尚无归档证券池的历史日期时才需要填写标的列表。
+使用 `.env.prod` 在本机启动时，运行以下命令。日常采集与研究使用自动生成的沪深主板证券池。回测在工作台选择归档研究任务或有历史证据的证券。量化库的清洁重建与重新采集顺序见[量化工作台](docs/quant/research-workbench.md)。
 
 ```bash
 python -m app serve --config prod
