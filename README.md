@@ -55,7 +55,7 @@ python -m app serve --config dev
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-使用 `.env.prod` 在本机启动时，运行以下命令。`QUANT_RESEARCH_POOL` 如已配置，等号右侧直接填写标的列表。
+使用 `.env.prod` 在本机启动时，运行以下命令。日常采集与研究使用自动生成的沪深主板证券池，`QUANT_RESEARCH_POOL` 可留空；只有成组回测或研究部署日期之前、当天尚无归档证券池的历史日期时才需要填写标的列表。
 
 ```bash
 python -m app serve --config prod

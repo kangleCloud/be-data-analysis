@@ -8,6 +8,7 @@ from uuid import UUID
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.store import three_year_boundary
+from app.quant.universe import ETF_GROUPS
 
 KINDS = ("COLLECT", "RESEARCH", "BACKTEST", "AI_ANALYSIS")
 STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")
@@ -59,6 +60,14 @@ def _group(value: Any) -> str:
     return value.strip()
 
 
+def _scope(asset_type: Any, group: Any) -> dict:
+    if asset_type in (None, "STOCK") and group in (None, "MAIN"):
+        return {"assetType": "STOCK", "group": "MAIN"}
+    if asset_type == "ETF" and isinstance(group, str) and group in ETF_GROUPS:
+        return {"assetType": "ETF", "group": group}
+    raise ValueError("股票仅支持沪深主板；ETF 研究必须选择支持的类别")
+
+
 def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> dict:
     """正规化任务参数以便幂等存储。"""
     now = now or datetime.now(SHANGHAI)
@@ -74,14 +83,14 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
         if data_type == "DAILY":
             if symbol is not None:
                 validate_symbol(asset_type, symbol)
-            elif asset_type is not None:
-                raise ValueError("按资产类型采集时必须指定证券代码")
+            scope = ({"assetType": asset_type, "symbol": symbol} if symbol is not None
+                     else _scope(asset_type, parameters.get("group")))
             date_args = {key: parameters[key] for key in ("startDate", "endDate") if key in parameters}
             if date_args:
                 start, end = _range(date_args, now)
                 date_args = {"startDate": start, "endDate": end}
             # 隐含日期由工作首次领取时决定，重试不随提交时间变化。
-            return {"dataType": data_type, **({"assetType": asset_type, "symbol": symbol} if symbol else {}), **date_args}
+            return {"dataType": data_type, **scope, **date_args}
         if data_type not in ("MINUTE", "TRADES") or asset_type != "STOCK":
             raise ValueError("分钟或成交明细仅支持指定股票")
         validate_symbol(asset_type, symbol)
@@ -94,14 +103,13 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
             result["period"] = period
         return result
     if kind == "RESEARCH":
-        result = {"asOf": bounded_date(parameters.get("asOf"), now)}
-        for key, options in (("strategy", STRATEGIES), ("assetType", ("STOCK", "ETF"))):
-            if key in parameters and parameters[key] is not None:
-                if parameters[key] not in options:
-                    raise ValueError("策略或资产类型无效")
-                result[key] = parameters[key]
-        if parameters.get("group") is not None:
-            result["group"] = _group(parameters["group"])
+        result = {"asOf": bounded_date(parameters.get("asOf"), now),
+                  **_scope(parameters.get("assetType"), parameters.get("group"))}
+        strategy = parameters.get("strategy")
+        if strategy is not None:
+            if strategy not in STRATEGIES:
+                raise ValueError("策略无效")
+            result["strategy"] = strategy
         return result
     if kind == "BACKTEST":
         asset_type, strategy = parameters.get("assetType"), parameters.get("strategy")

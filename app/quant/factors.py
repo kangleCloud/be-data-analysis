@@ -163,7 +163,7 @@ def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverifi
     if not isinstance(signal, str) or len(signal) <= 10:
         raise ValueError("缺少收盘后信号时间")
     cutoff = _time(signal)
-    if cutoff.date() != trading_close.date() or cutoff <= trading_close:
+    if cutoff <= trading_close:
         raise ValueError("信号时间必须是交易日收盘之后")
     if cutoff > datetime.now(SHANGHAI):
         raise ValueError("收盘数据尚不可用")
@@ -204,14 +204,15 @@ def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverifi
         output.append({"symbol": symbol, "assetType": kind, "group": item["group"], "factors": factors,
                        "scores": {}, "quality": "CALLER_ASSERTED" if verified else "UNVERIFIED"})
     if ranked:
-        _score(output)
+        score_groups(output)
     return {"asOf": request["asOf"], "signalAt": signal, "dataVersion": request["dataVersion"], "factorVersion": FACTOR_VERSION, "calendarHash": calendar_hash,
             "computedAt": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
             "quality": {"status": "LIMITED", "reasons": ["输入连续性、证券资格及历史可见性由调用方声明，未经本服务独立核验"]},
             "factorDefinitions": definitions(), "items": output}
 
 
-def _score(output: list[dict[str, Any]]) -> None:
+def score_groups(output: list[dict[str, Any]]) -> None:
+    """对完整可比组统一计算百分位和排名。"""
     pools: dict[tuple[str, str, str, str], list[float]] = {}
     eligible = {}
     for index, item in enumerate(output):
@@ -317,7 +318,7 @@ def rank(request: dict[str, Any]) -> dict[str, Any]:
     actual = [(row["assetType"], row["symbol"], row["group"]) for row in items]
     if len(set(actual)) != len(actual) or len({(row[0], row[1]) for row in actual}) != len(actual) or set(actual) != set(expected):
         raise ValueError("证券池与预期清单不一致")
-    _score(items)
+    score_groups(items)
     return {"asOf": metadata[0], "signalAt": metadata[1], "dataVersion": metadata[2], "factorVersion": metadata[3], "calendarHash": metadata[4],
             "sourceBatchIds": batch_ids, "computedAt": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
             "quality": {"status": "LIMITED", "reasons": ["输入连续性、证券资格及历史可见性由调用方声明，未经本服务独立核验"]},

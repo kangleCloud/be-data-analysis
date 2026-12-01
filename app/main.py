@@ -23,9 +23,11 @@ from app.api.stock_monitor import create_monitor_router
 from app.api.quant import create_quant_router
 from app.api.quant_jobs import create_quant_jobs_router
 from app.providers.akshare_quant import AkShareQuantProvider
+from app.providers.exchange_quant_universe import ExchangeQuantUniverseProvider
 from app.quant.pool import research_pool
 from app.quant.research import QuantResearch
 from app.quant.store import MySQLStore
+from app.quant.universe import DailyUniverse
 from app.quant.worker import QuantWorker
 from app.runtime.source_execution import SourceExecutor
 
@@ -42,7 +44,11 @@ def create_app(
 ) -> FastAPI:
     configured = settings or get_settings()
     store = quant_store or (MySQLStore(configured) if configured.quant_mysql_host else None)
-    pool = research_pool(configured.quant_research_pool)
+    try:
+        pool = research_pool(configured.quant_research_pool)
+    except ValueError:
+        LOGGER.warning("旧量化研究池格式无效，仅停用配置池历史查询")
+        pool = ()
 
     @asynccontextmanager
     async def lifespan(_application: FastAPI):
@@ -54,7 +60,10 @@ def create_app(
             if store is not None and scheduler_enabled:
                 executor = SourceExecutor(configured.redis_url.get_secret_value(), configured.source_timeout_seconds)
                 provider = AkShareQuantProvider(configured.source_timeout_seconds, executor=executor)
-                worker = QuantWorker(configured, store, QuantResearch(store, provider, pool), executor.control.client)
+                universe = DailyUniverse(ExchangeQuantUniverseProvider(configured.source_timeout_seconds,
+                                                                       executor=executor))
+                engine = QuantResearch(store, provider, pool, daily_universe=universe)
+                worker = QuantWorker(configured, store, engine, executor.control.client)
                 worker.start()
             yield
         finally:

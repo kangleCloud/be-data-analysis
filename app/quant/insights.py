@@ -82,7 +82,8 @@ def saved_evidence(store: Any, owner: str, source: dict, symbol: str | None) -> 
         raise InsightError("该任务的数据或计算结果不可用")
     summary_keys = ("dataType", "tradeDate", "asOf", "startDate", "endDate", "rowCount", "dataVersion",
                     "coverageFrom", "coverageTo", "lowPrice", "highPrice", "intervalReturn", "factorVersion",
-                    "eligibleCount", "candidateCount", "phases", "reasons")
+                    "universeCount", "verifiedCount", "insufficientDataCount", "eligibleCount", "candidateCount",
+                    "phases", "reasons")
     result = [{key: original[key] for key in summary_keys if key in original}]
     if source["kind"] == "RESEARCH":
         # 按照分页同组排名顺序取头部；按标的查询时扫描直到找到对应证据。

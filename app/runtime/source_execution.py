@@ -436,7 +436,11 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str]
         os.environ["TZ"] = "Asia/Shanghai"
         time.tzset()
         with controlled_http(control, call, keys, token, guard, deadline, read_seconds, started_event) as paging, quiet_progress():
-            function = getattr(akshare, call.function)
+            if call.function.startswith("exchange_quant_"):
+                from app.providers.exchange_quant_universe import EXCHANGE_QUANT_FUNCTIONS
+                function = EXCHANGE_QUANT_FUNCTIONS[call.function]
+            else:
+                function = getattr(akshare, call.function)
             clear = getattr(function, "cache_clear", None)
             if clear:
                 clear()
@@ -449,7 +453,8 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str]
                 LOGGER.info("AKShare剩余函数耗时 %.3f 秒（原签名/解析/拼接未分别测量）",
                             max(0.0, function_seconds-paging.metrics["wrapper"]))
             serialized = time.monotonic()
-            rows = frame.to_dict("records")
+            # 交易所参考函数直接返回记录列表，AKShare 函数返回 DataFrame。
+            rows = frame.to_dict("records") if hasattr(frame, "to_dict") else frame
             audit_started = time.monotonic()
             paging.finish(rows)
             paging.measure(audit=time.monotonic()-audit_started)
