@@ -7,10 +7,10 @@ import re
 import threading
 import time
 from contextlib import contextmanager
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from queue import Empty
 from typing import Any, Callable, Iterator
 from uuid import uuid4
@@ -27,13 +27,14 @@ from app.providers.ths_paging import IndividualPaging
 from app.providers.http import bounded_timeout, error_metadata, quiet_progress
 
 LOGGER = logging.getLogger(__name__)
+quant_job_id: ContextVar[str | None] = ContextVar("quant_job_id", default=None)
 PREFIX = "stock:source-control:v1:"
 GLOBAL_LIMIT = 6
-SOURCE_LIMITS = {"ths": 3, "xq": 3, "sina": 2, "sse": 2, "szse": 2, "bse": 2}
+SOURCE_LIMITS = {"ths": 3, "xq": 3, "sina": 4, "tencent": 2, "sse": 2, "szse": 2, "bse": 2}
 LEASE_SECONDS = 30
 RENEW_SECONDS = 10
 CLEANUP_SECONDS = 2
-GROUPS = {"ths", "sina", "xq", "sse", "szse", "bse"}
+GROUPS = set(SOURCE_LIMITS)
 ACQUIRE_SCRIPT = """
 local g, s = nil, nil
 for i=1,tonumber(ARGV[3]) do if redis.call('exists', KEYS[i]) == 0 then g=i; break end end
@@ -161,6 +162,7 @@ class SourceCall:
 
     batch_interval_keys: tuple[str, ...] = ()
     entry_lane: str | None = None
+    quant_job_id: str | None = None
 
 
 def _public_symbol(call: SourceCall) -> str | None:
@@ -316,6 +318,10 @@ def controlled_http(control: SourceControl, call: SourceCall, keys: tuple[str, s
                     started_event.set()
                 network_started = time.monotonic()
                 paging.measure(requests=1)
+                if call.quant_job_id is not None:
+                    # 在实际发送入口计数，源进程被终止时也能统计已发起的请求。
+                    LOGGER.info("量化HTTP jobId=%s function=%s group=%s symbol=%s",
+                                call.quant_job_id, call.function, call.group, _public_symbol(call))
                 try:
                     response = original(session, request, **options)
                 finally:
@@ -430,24 +436,27 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str]
         initialized = time.monotonic()
         from app.core.logging import configure_logging
         configure_logging("info", "source:"+call.function)
-        import akshare
+        if call.function == "tencent_quant_stock_day":
+            from app.providers.akshare_quant import tencent_quant_stock_day
+            function = tencent_quant_stock_day
+        elif call.function.startswith("exchange_quant_"):
+            from app.providers.exchange_quant_universe import EXCHANGE_QUANT_FUNCTIONS
+            function = EXCHANGE_QUANT_FUNCTIONS[call.function]
+        else:
+            import akshare
+            function = getattr(akshare, call.function)
         LOGGER.info("源初始化耗时 %.2f 秒 function=%s symbol=%s sourcePid=%s",
                     time.monotonic()-initialized, call.function, _public_symbol(call), os.getpid())
         os.environ["TZ"] = "Asia/Shanghai"
         time.tzset()
         with controlled_http(control, call, keys, token, guard, deadline, read_seconds, started_event) as paging, quiet_progress():
-            if call.function.startswith("exchange_quant_"):
-                from app.providers.exchange_quant_universe import EXCHANGE_QUANT_FUNCTIONS
-                function = EXCHANGE_QUANT_FUNCTIONS[call.function]
-            else:
-                function = getattr(akshare, call.function)
             clear = getattr(function, "cache_clear", None)
             if clear:
                 clear()
             fetched = time.monotonic()
             frame = function(**call.parameters)
             function_seconds = time.monotonic()-fetched
-            LOGGER.info("AKShare函数执行耗时 %.2f 秒 function=%s symbol=%s sourcePid=%s",
+            LOGGER.info("源函数执行耗时 %.2f 秒 function=%s symbol=%s sourcePid=%s",
                         function_seconds, call.function, _public_symbol(call), os.getpid())
             if paging.enabled:
                 LOGGER.info("AKShare剩余函数耗时 %.3f 秒（原签名/解析/拼接未分别测量）",
@@ -594,6 +603,9 @@ class SourceExecutor:
             return self._call_locked(call)
 
     def _call_locked(self, call: SourceCall) -> Any:
+        job_id = quant_job_id.get()
+        if job_id is not None:
+            call = replace(call, quant_job_id=job_id)
         if call.mode != self.mode:
             raise ValueError("Provider 与源执行器采集模式不一致")
         if call.group not in GROUPS:
@@ -832,9 +844,11 @@ def completed(actions: list[tuple[str, str, Callable[..., Any]]], *, source: Any
                 pass
             if pending:
                 done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                finished = []
                 for future in done:
                     pending.pop(future)
-                    yield future.result()
+                    finished.append(future.result())
+                yield from sorted(finished, key=lambda result: result[3])
             elif waiting:
                 if ready_deadline is None or time.monotonic() >= ready_deadline:
                     for key, _, _ in waiting:

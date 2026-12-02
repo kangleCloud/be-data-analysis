@@ -71,7 +71,7 @@ python -m app serve --config prod
 APP_ENV=dev python -m app collect
 ```
 
-`serve` 启动健康接口与内置调度：个股、ETF、市场行情、资金各自独立120秒周期，同任务不重叠、不积压或补跑。AUTO全局最多6个源名额，THS/XQ各3个、SINA/交易所各2个；个股和市场行情各最多三项在途，ETF全表及资金分页按原业务复用。详见[采样调度与并发](docs/runtime/sampling-scheduling.md)。北京时间交易日上午 09:30–11:30、下午 13:00–15:10 每两分钟尝试采集一次。两次市场启动至少120秒；快轮按定点节奏，耗时>=120秒的慢轮完成回收后若仍在交易窗口立即接续；不补历史时段、不重叠，非交易日由交易日历跳过。locked/throttled等快速退出等待下一定点，不忙循环。CLI `collect` 使用 auto，可在采集窗口内主动触发，但仍受 Redis 锁、120 秒最小间隔和源冷却限制。
+`serve` 启动健康接口与内置调度：个股、ETF、市场行情、资金各自独立120秒周期，同任务不重叠、不积压或补跑。AUTO全局最多6个源名额，THS/XQ各3个、SINA 4个、交易所2个；个股和市场行情各最多三项在途，ETF全表及资金分页按原业务复用。详见[采样调度与并发](docs/runtime/sampling-scheduling.md)。北京时间交易日上午 09:30–11:30、下午 13:00–15:10 每两分钟尝试采集一次。两次市场启动至少120秒；快轮按定点节奏，耗时>=120秒的慢轮完成回收后若仍在交易窗口立即接续；不补历史时段、不重叠，非交易日由交易日历跳过。locked/throttled等快速退出等待下一定点，不忙循环。CLI `collect` 使用 auto，可在采集窗口内主动触发，但仍受 Redis 锁、120 秒最小间隔和源冷却限制。
 
 交易日历通过 AKShare 新浪接口独立刷新后缓存在 Redis DB 2；启动时补建，每月 1 日北京时间 00:10 常规刷新，失败自动重试每天最多一次。缓存未覆盖当天时不会凭工作日推断交易日，市场快照降级、个股跳过。`python -m app calendar-refresh` 可手动触发受限频保护的自动刷新。受保护的同步手动任务接口见 [交易日历与内部任务 V1](docs/calendar/trading-calendar-jobs-v1.md)。
 
@@ -100,7 +100,7 @@ tail -f /data/logs/be-data-analysis/service.log
 
 源进程异常退出不触发源冷却，超时/取消仍TERM/KILL并回收。一个服务父进程启动个股、ETF、市场行情、资金四个独立120秒周期，各任务不重叠、不积压、不补跑。个股最多三只、指数/行业/概念最多三项在途；即时资金页数发现串行、两页滑动窗口、两条通道各自复用Session，ETF一次全表。完整市场刷新优先提交资金与三项行情共四个候选调用，按完成顺序发布，真实源配额不变。
 
-四个采集入口为`stock:source-control:v1:entry:{monitor,etf,quotes,funds}`，日历使用calendar入口、交易所字典使用reference入口；股票资料与报价共用monitor，ETF资料/字典/资产配置共用etf。原完整market刷新原子获取quotes/funds，忙时立即locked/409。AUTO源调用共用全局6路/THS及XQ各3路/SINA及交易所各2路配额；租约30秒/每10秒续租，HTTP间隔、冷却、源超时不变。资金只读有效日历缓存，UNKNOWN时降级，由独立日历任务补建。
+四个采集入口为`stock:source-control:v1:entry:{monitor,etf,quotes,funds}`，日历使用calendar入口、交易所字典使用reference入口；股票资料与报价共用monitor，ETF资料/字典/资产配置共用etf。原完整market刷新原子获取quotes/funds，忙时立即locked/409。AUTO源调用共用全局6路/THS及XQ各3路/SINA 4路及交易所2路配额；租约30秒/每10秒续租，HTTP间隔、冷却、源超时不变。资金只读有效日历缓存，UNKNOWN时降级，由独立日历任务补建。
 
 每模块/每股完成立即发布。市场快照采用WATCH/MULTI/EXEC，只合并本次变化模块；首次尝试后最多3次冲突重试，每次重新读最新快照/版本。资金点、股票版本与通知仍在原监控锁及同一事务中，失败变化通知不造点。控制Redis或业务发布失败停止后续处理。详见[执行控制与源验证](docs/providers/source-health-check.md)。
 
@@ -153,4 +153,4 @@ python -m compileall app
 
 仓库不提供已删除的tests目录或默认pytest入口。2026-10-14的155项验证使用/tmp中的模拟HTTP、固定DataFrame和fake Redis；本轮未重跑，历史命令见[源验证记录](docs/providers/source-health-check.md)。真实源健康、生产性能和生产部署仍未实测。
 
-量化申请、Python 计算、三年 MySQL 留存与新浪供应覆盖见 [盘后量化工作台](docs/quant/research-workbench.md)。
+量化申请、Python 计算、三年 MySQL 留存与日线采集覆盖见 [盘后量化工作台](docs/quant/research-workbench.md)。

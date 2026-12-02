@@ -8,7 +8,6 @@ from uuid import UUID
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.store import three_year_boundary
-from app.quant.universe import ETF_GROUPS
 
 KINDS = ("COLLECT", "RESEARCH", "BACKTEST", "AI_ANALYSIS")
 STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")
@@ -17,6 +16,7 @@ STRATEGIES = ("short", "medium", "long")
 PHASES = ("sampleIn", "validation", "sampleOut")
 COSTS = ("buyCommission", "sellCommission", "sellTax", "slippage", "minCommission")
 PERIODS = (1, 5, 15, 30, 60)
+AUDIT_STATUSES = ("COVERED", "EXEMPT", "GAP", "UNVERIFIED", "RISK")
 
 
 def uuid_text(value: Any) -> str:
@@ -57,9 +57,7 @@ def _range(value: Any, now: datetime) -> tuple[str, str]:
 def _scope(asset_type: Any, group: Any) -> dict:
     if asset_type in (None, "STOCK") and group in (None, "MAIN"):
         return {"assetType": "STOCK", "group": "MAIN"}
-    if asset_type == "ETF" and isinstance(group, str) and group in ETF_GROUPS:
-        return {"assetType": "ETF", "group": group}
-    raise ValueError("股票仅支持沪深主板；ETF 研究必须选择支持的类别")
+    raise ValueError("股票仅支持沪深主板")
 
 
 def backtest_options_for(asset_type: str, group: str, start: str, end: str,
@@ -71,6 +69,15 @@ def backtest_options_for(asset_type: str, group: str, start: str, end: str,
     if keyword and not re.fullmatch(r"[0-9]{1,6}", keyword):
         raise ValueError("搜索词应为一至六位证券代码")
     return scope["assetType"], scope["group"], start, end, keyword
+
+
+def coverage_audit_for(asset_type: str, group: str | None, day: str,
+                       status: str | None, now: datetime) -> tuple:
+    """按研究资产组和交易日验证只读对账筛选。"""
+    scope = _scope(asset_type, group)
+    if status is not None and status not in AUDIT_STATUSES:
+        raise ValueError("对账状态无效")
+    return scope["assetType"], scope["group"], bounded_date(day, now), status
 
 
 def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> dict:
@@ -89,6 +96,22 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
             mode = parameters.get("mode", "FILL_GAPS")
             if mode not in ("FILL_GAPS", "RECHECK"):
                 raise ValueError("日线采集模式仅支持 FILL_GAPS 或 RECHECK")
+            if "symbols" in parameters:
+                symbols = parameters["symbols"]
+                if (mode != "RECHECK" or "symbol" in parameters
+                        or not isinstance(symbols, list) or not symbols
+                        or "startDate" not in parameters or "endDate" not in parameters):
+                    raise ValueError("批量重新校验需要证券清单和明确日期区间")
+                for entry in symbols:
+                    validate_symbol(asset_type, entry)
+                if len(set(symbols)) != len(symbols):
+                    raise ValueError("重新校验证券不能重复")
+                start, end = _range(parameters, now)
+                scope = {"assetType": asset_type}
+                if asset_type != "INDEX" and parameters.get("group") is not None:
+                    scope = _scope(asset_type, parameters["group"])
+                return {"dataType": data_type, "mode": mode, **scope, "symbols": sorted(symbols),
+                        "startDate": start, "endDate": end}
             # 指数日线没有可比组，必须显式给出证券代码。
             if asset_type == "INDEX" and symbol is None:
                 raise ValueError("指数日线必须指定证券代码")
@@ -127,8 +150,8 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
         return result
     if kind == "BACKTEST":
         asset_type, strategy = parameters.get("assetType"), parameters.get("strategy")
-        if asset_type not in ("STOCK", "ETF") or strategy not in STRATEGIES:
-            raise ValueError("回测仅支持单一资产类型和策略")
+        if asset_type != "STOCK" or strategy not in STRATEGIES:
+            raise ValueError("回测仅支持沪深主板股票和单一策略")
         result = {**_scope(asset_type, parameters.get("group")), "strategy": strategy}
         source_selected = "sourceJobId" in parameters
         if source_selected == ("symbols" in parameters):
@@ -163,7 +186,6 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
         return result
     result = {"resultJobId": uuid_text(parameters.get("resultJobId"))}
     if parameters.get("symbol") is not None:
-        if not isinstance(parameters["symbol"], str) or not re.fullmatch(r"[0-9]{6}", parameters["symbol"]):
-            raise ValueError("分析标的代码无效")
+        validate_symbol("STOCK", parameters["symbol"])
         result["symbol"] = parameters["symbol"]
     return result

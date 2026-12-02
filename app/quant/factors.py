@@ -10,6 +10,9 @@ from datetime import date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.quant.history import validate_symbol
+from app.quant.universe import STOCK_GROUP
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 FACTOR_VERSION = "1.2.0"
 
@@ -33,18 +36,20 @@ def _number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _series(rows: list[dict[str, Any]], cutoff: datetime) -> list[dict[str, Any]]:
-    """仅使用截止时刻前可见记录；每日只能有一个已完成收盘值。"""
+def _series(rows: list[dict[str, Any]], trading_close: datetime, cutoff: datetime) -> list[dict[str, Any]]:
+    """仅使用研究日及之前、截止时刻前可见的收盘值。"""
     result: dict[date, dict[str, Any]] = {}
     for row in rows:
         value = str(row.get("time", row.get("date", "")))
         if len(value) != 10:
             raise ValueError("仅支持完整日线，不支持盘中行情")
         stamp = _time(value)
+        if stamp > trading_close:
+            continue
         if not isinstance(row.get("availableAt"), str) or len(row["availableAt"]) <= 10:
             raise ValueError("缺少行情可见时间")
         available = _time(str(row["availableAt"]))
-        if stamp > cutoff or available > cutoff:
+        if available > cutoff:
             continue
         if available < stamp:
             raise ValueError("行情可见时间早于行情时间")
@@ -102,8 +107,8 @@ def _yang_zhang(rows: list[dict[str, Any]], window: int) -> float | None:
                      + (1 - weight) * statistics.fmean(range_variance))
 
 
-def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], cutoff: datetime) -> dict[str, Any]:
-    if not rows or rows[-1]["time"].date() != cutoff.date():
+def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], as_of: date) -> dict[str, Any]:
+    if not rows or rows[-1]["time"].date() != as_of:
         return {}
     prices = [row["close"] for row in rows]
     by_day = {row["time"].date(): row["close"] for row in benchmark}
@@ -146,7 +151,7 @@ def definitions() -> list[dict[str, Any]]:
     result = []
     def add(name: str, formula: str, window: int) -> None:
         result.append({"name": name, "formula": formula, "window": window,
-                       "assetTypes": ["STOCK", "ETF"], "version": FACTOR_VERSION})
+                       "assetTypes": ["STOCK"], "version": FACTOR_VERSION})
     for n in (5, 20, 60, 120):
         add(f"return_{n}d", "close[t]/close[t-n]-1", n)
         add(f"ma_{n}d", "mean(close[t-n+1:t])", n)
@@ -207,7 +212,10 @@ def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverifi
     benchmark_rows = request.get("benchmarks", [])
     if not isinstance(benchmark_rows, list) or not isinstance(request.get("items"), list) or not request["items"]:
         raise ValueError("证券池或基准格式无效")
-    benchmarks = {entry["symbol"]: _continuous(_series(entry["bars"], cutoff), calendar) if entry.get("qualityVerified") is True else [] for entry in benchmark_rows}
+    benchmarks = {
+        entry["symbol"]: _continuous(_series(entry["bars"], trading_close, cutoff), calendar)
+        if entry.get("qualityVerified") is True else [] for entry in benchmark_rows
+    }
     if len(benchmarks) != len(benchmark_rows):
         raise ValueError("基准重复")
     output = []
@@ -218,15 +226,13 @@ def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverifi
             raise ValueError("证券重复")
         seen.add(key)
         kind, symbol = key
-        if kind not in {"STOCK", "ETF"} or not isinstance(item.get("group"), str) or not item["group"].strip() or not isinstance(symbol, str):
-            raise ValueError("资产类型、证券或可比组无效")
-        if kind == "STOCK" and not (len(symbol) == 6 and symbol.isdigit() and symbol.startswith(("600", "601", "603", "605", "000", "001", "002", "003"))):
-            raise ValueError("股票不属于受支持的沪深主板")
-        if kind == "ETF" and not (len(symbol) == 6 and symbol.isdigit() and symbol.startswith(("5", "1"))):
-            raise ValueError("ETF 代码无效")
+        if kind != "STOCK" or item.get("group") != STOCK_GROUP:
+            raise ValueError("因子计算仅支持沪深主板股票")
+        validate_symbol(kind, symbol)
         verified = item.get("qualityVerified") is True and item.get("universeVerified") is True and item.get("securityEligible") is True
-        bars = _continuous(_series(item.get("bars", []), cutoff), calendar)
-        factors = _compute(bars, benchmarks.get(item.get("benchmark"), []), cutoff) if verified or describe_unverified else {}
+        bars = _continuous(_series(item.get("bars", []), trading_close, cutoff), calendar)
+        factors = (_compute(bars, benchmarks.get(item.get("benchmark"), []), trading_close.date())
+                   if verified or describe_unverified else {})
         output.append({"symbol": symbol, "assetType": kind, "group": item["group"], "factors": factors,
                        "scores": {}, "quality": "CALLER_ASSERTED" if verified else "UNVERIFIED"})
     if ranked:
@@ -243,7 +249,9 @@ def score_groups(output: list[dict[str, Any]]) -> None:
     eligible = {}
     for index, item in enumerate(output):
         for name, specs in STRATEGIES.items():
-            eligible[index, name] = item["quality"] != "UNVERIFIED" and _eligible(name, item["factors"])
+            eligible[index, name] = (item["quality"] != "UNVERIFIED"
+                                     and item.get("coverageByStrategy", {}).get(name, "AVAILABLE") == "AVAILABLE"
+                                     and _eligible(name, item["factors"]))
             if eligible[index, name]:
                 for factor_name, _, _ in specs:
                     key = (item["assetType"], item["group"], name, factor_name)

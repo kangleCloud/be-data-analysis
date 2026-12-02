@@ -2,16 +2,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import hashlib
 import json
-from typing import Any
+import logging
+from time import sleep
+from typing import Any, TypeVar
 from uuid import uuid4
 
-from app.quant.history import PRICE_FIELDS, SHANGHAI, SINA_SOURCE, adjusted_rows
+from pymysql.err import OperationalError
 
+from app.quant.history import (
+    PRICE_FIELDS, SHANGHAI, SINA_SOURCE, TENCENT_SOURCE, StockDay,
+    adjusted_rows, amount_conflict, fallback_eligibility, merge_stock_day,
+)
+
+LOGGER = logging.getLogger(__name__)
+MYSQL_DEADLOCK = 1213
+WriteResult = TypeVar("WriteResult")
 JOB_FIELDS = ("jobId", "requestId", "kind", "status", "quality", "createdAt", "updatedAt", "result", "error", "researchDate")
 JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality,
                   create_time AS createdAt, update_time AS updatedAt, result, error,
@@ -29,6 +40,10 @@ class ConflictError(ValueError):
 
 class LeaseLostError(RuntimeError):
     """该任务已换领，结果不能提交。"""
+
+
+class MarketDataDeadlockError(RuntimeError):
+    """量化行情写入的死锁重试次数已用尽。"""
 
 
 def canonical(value: Any) -> str:
@@ -80,6 +95,9 @@ class Revision:
     def reference(self) -> dict:
         return {"revisionId": self.revision_id, "tradeDate": self.trade_date,
                 "availableAt": self.available_at, "source": self.source, "hash": self.content_hash}
+
+    def stock_day(self) -> StockDay:
+        return StockDay(self.body, self.source, self.source_function, datetime.fromisoformat(self.captured_at))
 
 
 class MySQLStore:
@@ -135,7 +153,8 @@ class MySQLStore:
             cursor.execute(f"""SELECT {JOB_COLUMNS}, request_hash FROM quant_analysis_job
                 WHERE owner_id=%s AND request_id=%s""", (owner, request_id))
             row = cursor.fetchone()
-            if row["request_hash"] != request_hash:
+            # 固定日程 ID 跨版本仍表示同日任务。外部申请按内容判重。
+            if owner != "SYSTEM" and row["request_hash"] != request_hash:
                 raise ConflictError("同一申请编号已用于不同的任务")
             return self._job(row)
 
@@ -170,10 +189,10 @@ class MySQLStore:
         args = job_id, owner, section
         condition = "r.job_id=%s AND j.owner_id IN (%s,'SYSTEM') AND r.section=%s"
         if strategy is not None:
-            condition += " AND JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.strategy'))=%s"
+            condition += " AND r.strategy_key=%s"
             args += (strategy,)
         if symbol is not None:
-            condition += " AND JSON_UNQUOTE(JSON_EXTRACT(r.body,'$.symbol'))=%s"
+            condition += " AND r.symbol_key=%s"
             args += (symbol,)
         with self.cursor() as cursor:
             cursor.execute(f"""SELECT COUNT(*) AS total FROM quant_analysis_row AS r
@@ -240,13 +259,14 @@ class MySQLStore:
         ids = self.evidence_ids(owner, job_id)
         if not ids:
             return {"list": [], "total": 0}
-        sections, factors = [], {}
+        sections, daily, factors = [], {}, {}
         with self.cursor() as cursor:
             for offset in range(0, len(ids), 500):
                 values = ids[offset:offset + 500]
                 placeholders = ",".join(["%s"] * len(values))
                 cursor.execute(f"""SELECT item.asset_type,item.symbol,item.trade_date,item.id,
-                       JSON_LENGTH(payload.body) AS count_items,item.series,
+                       JSON_LENGTH(payload.body) AS count_items,item.series,item.source,item.source_function,
+                       item.captured_time,item.available_time,
                        JSON_EXTRACT(payload.body,'$.factor') AS factor
                     FROM quant_data_revision item JOIN quant_data_payload payload ON payload.content_hash=item.content_hash
                     WHERE item.id IN ({placeholders})
@@ -256,8 +276,14 @@ class MySQLStore:
                         key = (item["asset_type"], item["symbol"], item["series"].lower())
                         factors.setdefault(key, []).append({"time": item["trade_date"].isoformat(),
                                                            "factor": float(item["factor"])})
+                    elif item["series"] == "DAILY":
+                        key = item["asset_type"], item["symbol"], item["trade_date"]
+                        old = daily.get(key)
+                        if old is None or (item["available_time"], item["id"]) > (old["available_time"], old["id"]):
+                            daily[key] = item
                     else:
                         sections.append(item)
+            sections.extend(daily.values())
             for series in factors.values():
                 series.sort(key=lambda row: row["time"])
             sections.sort(key=lambda row: (row["trade_date"], row["asset_type"], row["symbol"], row["id"]))
@@ -277,6 +303,8 @@ class MySQLStore:
                         for value in values[begin:begin + size - len(records)]:
                             entry = {"assetType": item["asset_type"], "symbol": item["symbol"], **value}
                             if item["series"] == "DAILY":
+                                entry.update(source=item["source"], sourceFunction=item["source_function"],
+                                             capturedAt=local_iso(item["captured_time"]), availableAt=local_iso(item["available_time"]))
                                 for basis in ("qfq", "hfq"):
                                     anchors = factors.get((item["asset_type"], item["symbol"], basis), ())
                                     adjusted = adjusted_rows([value], anchors, basis)
@@ -286,13 +314,41 @@ class MySQLStore:
                 total += count
             return {"list": records, "total": total}
 
+    def minute_archive(self, symbol: str, day: str, period: int, page: int, size: int) -> dict:
+        """分页读取指定交易日已经归档的分钟行情。"""
+        revisions = self.series(f"MINUTE{period}", "STOCK", symbol, day, day, datetime.now(SHANGHAI))
+        revision = revisions[-1] if revisions else None
+        rows = revision.body if revision else []
+        offset = (page - 1) * size
+        return {"list": rows[offset:offset + size], "total": len(rows), "tradeDate": day,
+                "symbol": symbol, "period": period, "source": revision.source if revision else None,
+                "coverageFrom": rows[0]["time"] if rows else None, "coverageTo": rows[-1]["time"] if rows else None,
+                "quality": "LIMITED" if rows else "UNAVAILABLE"}
+
+    def calendar_span(self, day: str, visible: datetime) -> Revision | None:
+        """读取可证明指定日期的最新完整日历范围。"""
+        with self.cursor() as cursor:
+            cursor.execute("""SELECT rev.*,payload.body FROM quant_data_revision AS rev
+                JOIN quant_data_payload AS payload ON payload.content_hash=rev.content_hash
+                WHERE rev.series='CALSPAN' AND rev.asset_type='MARKET' AND rev.symbol=''
+                  AND rev.available_time<=%s AND JSON_EXTRACT(payload.body,'$.complete')=CAST('true' AS JSON)
+                  AND JSON_UNQUOTE(JSON_EXTRACT(payload.body,'$.startDate'))<=%s
+                  AND JSON_UNQUOTE(JSON_EXTRACT(payload.body,'$.endDate'))>=%s
+                ORDER BY rev.available_time DESC,rev.id DESC LIMIT 1""", (utc(visible), day, day))
+            row = cursor.fetchone()
+            return self._revision(row) if row else None
+
     def claim(self) -> dict | None:
         """原子领取最早工作或恢复租约过期的工作。"""
         with self.cursor() as cursor:
             cursor.execute("""SELECT job_id, kind, owner_id, parameters, started_time, run_input FROM quant_analysis_job
                 WHERE (status='QUEUED' OR (status='RUNNING' AND lease_until < UTC_TIMESTAMP(6)))
-                ORDER BY JSON_EXTRACT(parameters,'$.historyBackfill') IS NOT NULL,
-                         create_time, job_id LIMIT 1 FOR UPDATE SKIP LOCKED""")
+                ORDER BY CASE
+                    WHEN JSON_EXTRACT(parameters,'$.historyBackfill') IS NOT NULL THEN 2
+                    WHEN owner_id='SYSTEM' THEN 0
+                    WHEN kind='COLLECT' AND JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.mode'))='FILL_GAPS'
+                         AND JSON_EXTRACT(parameters,'$.startDate') IS NOT NULL THEN 2
+                    ELSE 1 END, create_time, job_id LIMIT 1 FOR UPDATE SKIP LOCKED""")
             row = cursor.fetchone()
             if row is None:
                 return None
@@ -367,85 +423,296 @@ class MySQLStore:
                 WHERE job_id=%s AND section='progress'""", (job["job_id"],))
             return {row["row_index"]: json.loads(row["body"]) for row in cursor.fetchall()}
 
+    def save_progress(self, job: dict, entries: dict[int, dict]) -> None:
+        """批量记录无需写行情的标的断点。"""
+        if not entries:
+            return
+        with self.cursor() as cursor:
+            self._lock_owner(cursor, job)
+            cursor.executemany("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
+                VALUES (%s,'progress',%s,%s) ON DUPLICATE KEY UPDATE body=VALUES(body)""",
+                [(job["job_id"], index, canonical(body)) for index, body in entries.items()])
+
+    def _write_with_deadlock_retry(self, write: Callable[[Any], WriteResult], *,
+                                   job: dict | None, symbol: str) -> WriteResult:
+        for retries, delay in enumerate((0.1, 0.2, None)):
+            try:
+                with self.cursor() as cursor:
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    if job is not None:
+                        self._lock_owner(cursor, job)
+                    return write(cursor)
+            except OperationalError as exc:
+                if not exc.args or exc.args[0] != MYSQL_DEADLOCK:
+                    raise
+                LOGGER.warning("量化行情写入死锁 jobId=%s symbol=%s mysqlCode=%d retries=%d",
+                               job["job_id"] if job is not None else None, symbol, MYSQL_DEADLOCK, retries)
+                if delay is None:
+                    raise MarketDataDeadlockError("量化行情写入遇到数据库死锁，重试后仍未成功") from exc
+                sleep(delay)
+
     def save_series(self, series: str, kind: str, symbol: str, values: dict[str, Any],
                     source: str, function: str, captured: datetime, *, available: dict[str, datetime] | None = None,
                     job: dict | None = None) -> list[int]:
         """按日期保存不可变数据，重复内容复用，修订追加可见版本。"""
         if not values:
             return []
-        with self.cursor() as cursor:
-            if job is not None:
-                self._lock_owner(cursor, job)
+
+        def write(cursor):
             return self._save_series(cursor, series, kind, symbol, values, source, function, captured, available)
+
+        return self._write_with_deadlock_retry(write, job=job, symbol=symbol)
 
     def save_instrument(self, job: dict, asset: str, symbol: str, captured: datetime, *,
                         daily: tuple[dict[str, Any], str],
                         coverage: dict, factors: dict[str, tuple[dict[str, Any], str]] | None = None,
                         status: tuple[dict[str, Any], str, str, datetime] | None = None,
-                        progress: int | None = None) -> tuple[list[int], dict]:
+                        progress: int | None = None, previous_refs: tuple[int, ...] = (),
+                        factor_observed: dict[str, datetime] | None = None,
+                        stock_days: tuple[dict[str, StockDay], dict[str, StockDay], list[str]] | None = None,
+                        stock_unverified: set[str] | None = None,
+                        source_phase: str | None = None,
+                        ) -> tuple[list[int], dict]:
         """单只标的的日线、复权、状态与断点在同一事务写入，减少夜间数据库往返。"""
-        with self.cursor() as cursor:
-            self._lock_owner(cursor, job)
+        def write(cursor):
             values, function = daily
-            revision_ids = self._save_series(cursor, "DAILY", asset, symbol, values, SINA_SOURCE, function, captured)
+            revision_ids = list(previous_refs)
+            result = dict(coverage)
+            base_status, base_reason = result["status"], result.get("reason")
+            if stock_days is None:
+                revision_ids.extend(self._save_series(cursor, "DAILY", asset, symbol, values, SINA_SOURCE, function, captured))
+            else:
+                primary, fallback, expected = stock_days
+                dates = primary.keys() | fallback.keys() | set(expected)
+                revision_ids.extend(self._save_series(cursor, "DAILY", asset, symbol, dict.fromkeys(dates),
+                    SINA_SOURCE, "", captured, stock_daily=(primary, fallback, set(expected), stock_unverified or set(), result)))
             for basis, (series_values, series_function) in (factors or {}).items():
+                observed = (factor_observed or {}).get(basis, captured)
                 revision_ids.extend(self._save_series(cursor, basis, asset, symbol, series_values,
-                                                      SINA_SOURCE, series_function, captured))
+                                                      SINA_SOURCE, series_function, observed))
             if status is not None:
                 status_values, source, status_function, observed = status
                 revision_ids.extend(self._save_series(cursor, "STATUS", asset, symbol, status_values,
                                                       source, status_function, observed))
-            coverage = {**coverage, "dataVersion": digest(revision_ids)}
+            result["dataVersion"] = digest(revision_ids)
             if progress is not None:
-                body = canonical({"coverage": coverage, "refs": revision_ids})
+                checkpoint = {"coverage": result, "refs": revision_ids}
+                if source_phase == "sina" and stock_days is not None and result.get("missingDates"):
+                    checkpoint.update(pendingTencent=result["missingDates"], baseStatus=base_status, baseReason=base_reason)
+                body = canonical(checkpoint)
                 cursor.execute("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
                     VALUES (%s,'progress',%s,%s) ON DUPLICATE KEY UPDATE body=%s""",
                     (job["job_id"], progress, body, body))
-            return revision_ids, coverage
+            return revision_ids, result
+
+        return self._write_with_deadlock_retry(write, job=job, symbol=symbol)
 
     def _save_series(self, cursor: Any, series: str, kind: str, symbol: str, values: dict[str, Any],
                      source: str, function: str, captured: datetime,
-                     available: dict[str, datetime] | None = None) -> list[int]:
+                     available: dict[str, datetime] | None = None, *, stock_daily=None) -> list[int]:
         """在调用方事务内保存一条序列，重复内容复用已有修订。"""
         if not values:
             return []
-        prepared = {day: (digest(body), canonical(body)) for day, body in values.items()}
         # 并发采集同一序列时串行比较最新版本，A→B→A 仍保留有效修订。
         cursor.execute("""INSERT INTO quant_data_series (series,asset_type,symbol)
             VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE series=series""", (series, kind, symbol))
-        cursor.execute("""SELECT item.id,item.trade_date,item.content_hash,item.source,item.source_function,
-                          item.available_time
-            FROM quant_data_revision AS item JOIN (
-                SELECT MAX(id) AS id FROM quant_data_revision WHERE series=%s AND asset_type=%s AND symbol=%s
-                AND trade_date BETWEEN %s AND %s GROUP BY trade_date) AS head ON head.id=item.id""",
-            (series, kind, symbol, min(prepared), max(prepared)))
+        minute = series.startswith("MINUTE")
+        needs_body = minute or stock_daily is not None
+        body_selection = ",payload.body" if needs_body else ""
+        body_join = " JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash" if needs_body else ""
+        condition = "series=%s AND asset_type=%s AND symbol=%s AND trade_date BETWEEN %s AND %s"
+        if stock_daily is None:
+            head = f"SELECT MAX(id) AS id FROM quant_data_revision WHERE {condition} GROUP BY trade_date"
+        else:
+            head = f"""SELECT id FROM (SELECT id,ROW_NUMBER() OVER(PARTITION BY trade_date
+                ORDER BY available_time DESC,id DESC) AS version_rank FROM quant_data_revision
+                WHERE {condition}) AS ranked WHERE version_rank=1"""
+        cursor.execute(f"""SELECT item.id,item.trade_date,item.content_hash,item.source,item.source_function,
+                          item.available_time,item.captured_time{body_selection}
+            FROM quant_data_revision AS item JOIN ({head}) AS head ON head.id=item.id{body_join}""",
+            (series, kind, symbol, min(values), max(values)))
         previous = {row["trade_date"].isoformat(): row for row in cursor.fetchall()}
-        revision_ids = []
-        for day, (content_hash, encoded) in sorted(prepared.items()):
+        revision_ids = {}
+        payloads = {}
+        revisions = []
+        changed_days = []
+        captured_at = utc(captured)
+        if stock_daily is not None:
+            primary, fallback, expected, unresolved, result = stock_daily
+            statuses = self._stock_statuses(cursor, symbol, min(values), max(values), datetime.now(SHANGHAI))
+            counts = dict(result.get("sourceCounts", {}))
+            missing, unverified = [], set(result.get("unverifiedDates", ()))
+            written = set(result.pop("observedDates", ()))
+            failures = {row["tradeDate"]: row["reason"] for row in result.pop("fallbackFailures", ())}
+            supplements = result.get("amountSupplementCount", 0)
+        for day, body in sorted(values.items()):
             old = previous.get(day)
-            visible = utc(captured if available is None else available[day])
-            if (old and old["content_hash"] == content_hash and old["source"] == source
-                    and old["source_function"] == function
+            visible = captured_at if available is None else utc(available[day])
+            revision_captured = captured_at
+            row_source, row_function = source, function
+            if stock_daily is not None:
+                eligibility = ("UNVERIFIED" if day in unresolved and day not in statuses
+                               else fallback_eligibility(statuses.get(day, {})))
+                if eligibility == "EXEMPT":
+                    continue
+                archived = (StockDay(json.loads(old["body"]), old["source"], old["source_function"],
+                                    old["captured_time"].replace(tzinfo=timezone.utc)) if old else None)
+                patch = fallback.get(day) if eligibility == "EXPECTED" else None
+                selected = merge_stock_day(primary.get(day), patch, archived)
+                if day in expected and (selected is None or selected.body.get("amount") is None):
+                    if eligibility == "UNVERIFIED":
+                        unverified.add(day)
+                    else:
+                        missing.append(day)
+                        if patch is not None and day not in failures:
+                            if patch.body.get("amount") is None:
+                                failures[day] = "腾讯未提供可核验成交额"
+                            elif selected is not None and selected.source == SINA_SOURCE:
+                                conflict = amount_conflict(selected, patch)
+                                if conflict:
+                                    failures[day] = conflict
+                if selected is archived and old:
+                    revision_ids[day] = old["id"]
+                    continue
+                if selected is None:
+                    continue
+                body, row_source, row_function = selected.body, selected.source, selected.function
+                revision_captured = utc(selected.observed)
+                visible = revision_captured
+                if body.get("amountObservedAt") is not None:
+                    visible = max(visible, utc(datetime.fromisoformat(body["amountObservedAt"])))
+                if old:
+                    visible = max(visible, old["available_time"])
+                written.add(day)
+            if minute and old:
+                # 迟到写入补空白，重叠时点保留最近抓取的报价。
+                previous_bars = json.loads(old["body"])
+                older, newer = ((previous_bars, body) if captured_at >= old["captured_time"]
+                                else (body, previous_bars))
+                bars = {row["time"]: row for rows in (older, newer) for row in rows}
+                body = [bars[time] for time in sorted(bars)]
+                visible = max(visible, old["available_time"])
+                revision_captured = max(captured_at, old["captured_time"])
+            encoded = canonical(body)
+            content_hash = hashlib.sha256(encoded.encode()).hexdigest()
+            if (old and old["content_hash"] == content_hash and old["source"] == row_source
+                    and old["source_function"] == row_function
                     and (available is None or old["available_time"] == visible)):
-                revision_ids.append(old["id"])
+                revision_ids[day] = old["id"]
                 continue
-            cursor.execute("""INSERT INTO quant_data_payload (content_hash,body) VALUES (%s,%s)
-                ON DUPLICATE KEY UPDATE content_hash=content_hash""", (content_hash, encoded))
-            cursor.execute("""INSERT INTO quant_data_revision
+            payloads[content_hash] = encoded
+            revisions.append((series, kind, symbol, day, row_source, row_function, revision_captured, visible, content_hash))
+            changed_days.append(day)
+            if stock_daily is not None:
+                counts[row_source] = counts.get(row_source, 0) + 1
+                if body.get("amountSource") == TENCENT_SOURCE and (archived is None or
+                        any(body.get(key) != archived.body.get(key) for key in ("amount", "amountSource"))):
+                    supplements += 1
+        if stock_daily is not None:
+            result.update(sourceCounts=counts, amountSupplementCount=supplements, remainingGapCount=len(missing),
+                          missingDates=missing, unverifiedDates=sorted(unverified), rowCount=len(written),
+                          observedDates=sorted(written))
+            failures = [{"tradeDate": day, "reason": failures[day]} for day in missing if day in failures]
+            if failures:
+                result["fallbackFailures"] = failures
+            if written:
+                result.update(startDate=min(written), endDate=max(written))
+            elif revision_ids and not (missing or unverified):
+                result.update(startDate=min(revision_ids), endDate=max(revision_ids))
+                if result["status"] == "AVAILABLE":
+                    result["reason"] = "已有日线覆盖，已保留"
+            elif not (missing or unverified or written) and expected:
+                result.update(status="NOT_ELIGIBLE", reason="所选区间没有已核验的应采交易日")
+            if missing or unverified:
+                notes = [result.get("reason")]
+                notes.extend(reason for days, reason in ((missing, "缺少已核验日线或成交额"),
+                    (unverified, "停牌范围待核验")) if days)
+                state = "LIMITED" if written or revision_ids else "UNAVAILABLE"
+                result.update(status=state, reason="；".join(filter(None, notes)))
+        if revisions:
+            cursor.executemany("""INSERT INTO quant_data_payload (content_hash,body) VALUES (%s,%s)
+                ON DUPLICATE KEY UPDATE content_hash=content_hash""", sorted(payloads.items()))
+            cursor.executemany("""INSERT INTO quant_data_revision
                 (series,asset_type,symbol,trade_date,source,source_function,captured_time,available_time,content_hash)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (series, kind, symbol, day, source, function, utc(captured), visible, content_hash))
-            revision_ids.append(cursor.lastrowid)
-        return revision_ids
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""", revisions)
+            days = ",".join(["%s"] * len(changed_days))
+            # 仍持有序列锁，不依赖批量 INSERT 的自增 ID 连续。
+            cursor.execute(f"""SELECT trade_date, MAX(id) AS id FROM quant_data_revision
+                WHERE series=%s AND asset_type=%s AND symbol=%s AND trade_date IN ({days})
+                GROUP BY trade_date""", (series, kind, symbol, *changed_days))
+            revision_ids.update((row["trade_date"].isoformat(), row["id"]) for row in cursor.fetchall())
+        return [revision_ids[day] for day in sorted(revision_ids)]
+
+    @staticmethod
+    def _stock_statuses(cursor, symbol: str, start: str, end: str, visible: datetime) -> dict[str, dict]:
+        cursor.execute("""SELECT latest.trade_date,payload.body FROM (
+                SELECT trade_date,content_hash,ROW_NUMBER() OVER(PARTITION BY trade_date
+                    ORDER BY available_time DESC,id DESC) AS version_rank
+                FROM quant_data_revision WHERE series='STATUS' AND asset_type='STOCK' AND symbol=%s
+                    AND trade_date BETWEEN %s AND %s AND available_time<=%s) AS latest
+            JOIN quant_data_payload payload ON payload.content_hash=latest.content_hash WHERE latest.version_rank=1""",
+            (symbol, start, end, utc(visible)))
+        return {row["trade_date"].isoformat(): json.loads(row["body"]) for row in cursor.fetchall()}
+
+    def stock_statuses(self, symbol: str, start: str, end: str, visible: datetime) -> dict[str, dict]:
+        """读取补采日期内最新可见的证券状态。"""
+        with self.cursor() as cursor:
+            return self._stock_statuses(cursor, symbol, start, end, visible)
+
+    def same_day_collection_evidence(self, symbols: list[str], day: str, kind: str = "STOCK") -> dict[tuple[str, str], Revision]:
+        """读取该日可复用的日线和已归档资格证据。"""
+        placeholders = ",".join(["%s"] * len(symbols))
+        with self.cursor() as cursor:
+            cursor.execute(f"""SELECT revision.*,payload.body FROM (
+                SELECT item.*, ROW_NUMBER() OVER (PARTITION BY series,symbol
+                    ORDER BY available_time DESC,id DESC) AS version_rank
+                FROM quant_data_revision AS item WHERE asset_type=%s AND series IN ('DAILY','STATUS')
+                    AND symbol IN ({placeholders}) AND trade_date=%s AND available_time<=UTC_TIMESTAMP(6)
+                ) AS revision JOIN quant_data_payload AS payload ON payload.content_hash=revision.content_hash
+                WHERE revision.version_rank=1""", (kind, *symbols, day))
+            return {(row["series"], row["symbol"]): self._revision(row) for row in cursor.fetchall()}
 
     def collection_universe(self, kind: str, key: str, day: str, job_id: str) -> Revision | None:
         """查找任务已经固定的证券池；租约恢复不能将其切换到新的成员。"""
         with self.cursor() as cursor:
             cursor.execute("""SELECT item.*,payload.body FROM quant_data_revision AS item
                 JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
-                WHERE series='UNIVERSE' AND asset_type=%s AND symbol=%s AND trade_date=%s
-                AND JSON_UNQUOTE(JSON_EXTRACT(payload.body,'$.collectionJobId'))=%s
-                ORDER BY item.id DESC LIMIT 1""", (kind, key, day, job_id))
+                WHERE item.id=(SELECT MAX(candidate.id) FROM quant_data_revision AS candidate
+                    JOIN quant_data_payload AS candidate_payload ON candidate_payload.content_hash=candidate.content_hash
+                    WHERE candidate.series='UNIVERSE' AND candidate.asset_type=%s AND candidate.symbol=%s
+                      AND candidate.trade_date=%s AND JSON_UNQUOTE(JSON_EXTRACT(candidate_payload.body,'$.collectionJobId'))=%s)""",
+                (kind, key, day, job_id))
+            row = cursor.fetchone()
+            return self._revision(row) if row is not None else None
+
+    def universe_on_day(self, kind: str, key: str, day: str, visible: datetime) -> Revision | None:
+        """先选择最新可见修订 ID，再取证券池正文。"""
+        with self.cursor() as cursor:
+            cursor.execute("""SELECT item.*,payload.body FROM quant_data_revision AS item
+                JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
+                WHERE item.id=(SELECT id FROM quant_data_revision WHERE series='UNIVERSE'
+                    AND asset_type=%s AND symbol=%s AND trade_date=%s AND available_time<=%s
+                    ORDER BY available_time DESC,id DESC LIMIT 1)""", (kind, key, day, utc(visible)))
+            row = cursor.fetchone()
+            return self._revision(row) if row is not None else None
+
+    def latest_universe(self, kind: str, key: str, visible: datetime) -> Revision | None:
+        """取最近已归档证券池的官方上市日期，供按代码补采。"""
+        with self.cursor() as cursor:
+            cursor.execute("""SELECT item.*,payload.body FROM quant_data_revision AS item
+                JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
+                WHERE item.id=(SELECT id FROM quant_data_revision WHERE series='UNIVERSE'
+                    AND asset_type=%s AND symbol=%s AND available_time<=%s
+                    ORDER BY trade_date DESC,available_time DESC,id DESC LIMIT 1)""", (kind, key, utc(visible)))
+            row = cursor.fetchone()
+            return self._revision(row) if row is not None else None
+
+    def universe_by_id(self, revision_id: int) -> Revision | None:
+        """读取任务固定的证券池，证据到期时返回空。"""
+        with self.cursor() as cursor:
+            cursor.execute("""SELECT item.*,payload.body FROM quant_data_revision AS item
+                JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
+                WHERE item.id=%s AND item.series='UNIVERSE'""", (revision_id,))
             row = cursor.fetchone()
             return self._revision(row) if row is not None else None
 
@@ -471,7 +738,7 @@ class MySQLStore:
             return [self._revision(row) for row in cursor.fetchall()]
 
     def factor_series_batch(self, kind: str, symbols: list[str], start: str, end: str,
-                            visible: datetime) -> dict[tuple[str, str], list[Revision]]:
+                            visible: datetime, *, status_history: bool = False) -> dict[tuple[str, str], list[Revision]]:
         """一次读取分片内同一可见时点的日线、证券状态及复权锚点。"""
         placeholders = ",".join(["%s"] * len(symbols))
         with self.cursor() as cursor:
@@ -481,11 +748,11 @@ class MySQLStore:
                     FROM quant_data_revision AS item
                     WHERE asset_type=%s AND symbol IN ({placeholders}) AND available_time<=%s
                       AND ((series='DAILY' AND trade_date BETWEEN %s AND %s)
-                        OR (series='STATUS' AND trade_date=%s)
+                        OR (series='STATUS' AND trade_date BETWEEN %s AND %s)
                         OR (series='QFQ' AND trade_date<=%s))
                 ) AS revision JOIN quant_data_payload AS payload ON payload.content_hash=revision.content_hash
                 WHERE revision.version_rank=1 ORDER BY revision.trade_date""",
-                (kind, *symbols, utc(visible), start, end, end, end))
+                (kind, *symbols, utc(visible), start, end, start if status_history else end, end, end))
             indexed = {}
             for row in cursor.fetchall():
                 key = row["series"], row["symbol"]
@@ -535,24 +802,48 @@ class MySQLStore:
             raise ValueError("原始输入已到期，无法按原版本重放")
         return PinnedSeries(indexed)
 
-    def missing_coverage(self, pairs: list[tuple[str, str]],
-                         calendar_days: list[str]) -> dict[tuple[str, str], list[str]]:
+    def missing_coverage(self, pairs: list[tuple[str, str]], calendar_days: list[str], *,
+                         listing_dates: dict[tuple[str, str], str] | None = None,
+                         amount_days: list[str] | None = None) -> dict[tuple[str, str], list[str]]:
         """批量追踪未覆盖的原始日线；有证据的停牌与未上市日无需回补。"""
+        return {key: needed for key, (_, needed, _) in self.collection_days(
+            pairs, calendar_days, listing_dates=listing_dates, amount_days=amount_days).items()}
+
+    def collection_days(self, pairs: list[tuple[str, str]], calendar_days: list[str], *,
+                        listing_dates: dict[tuple[str, str], str] | None = None,
+                        amount_days: list[str] | None = None, recheck: bool = False
+                        ) -> dict[tuple[str, str], tuple[list[str], list[str], dict[str, str]]]:
+        """一次读取已核验应采日期和仍需请求的日期。"""
         if not calendar_days or not pairs:
             return {}
+        listings = listing_dates or {}
         symbols_by_type: dict[str, list[str]] = {}
         for asset, symbol in pairs:
             symbols_by_type.setdefault(asset, []).append(symbol)
-        missing: dict[tuple[str, str], list[str]] = {}
+        plans = {}
         with self.cursor() as cursor:
             for asset, symbols in symbols_by_type.items():
                 placeholders = ",".join(["%s"] * len(symbols))
-                cursor.execute(f"""SELECT DISTINCT symbol, trade_date FROM quant_data_revision
-                    WHERE series='DAILY' AND asset_type=%s AND symbol IN ({placeholders})
-                    AND trade_date BETWEEN %s AND %s""",
-                    (asset, *symbols, calendar_days[0], calendar_days[-1]))
-                present = {(row["symbol"], row["trade_date"].isoformat()) for row in cursor.fetchall()}
-                cursor.execute(f"""SELECT observation.symbol, observation.trade_date FROM (
+                present = set()
+                if not recheck:
+                    cursor.execute(f"""SELECT DISTINCT symbol, trade_date FROM quant_data_revision
+                        WHERE series='DAILY' AND asset_type=%s AND symbol IN ({placeholders})
+                        AND trade_date BETWEEN %s AND %s AND available_time<=UTC_TIMESTAMP(6)""",
+                        (asset, *symbols, calendar_days[0], calendar_days[-1]))
+                    present = {(row["symbol"], row["trade_date"].isoformat()) for row in cursor.fetchall()}
+                if not recheck and amount_days and asset == "STOCK":
+                    cursor.execute(f"""SELECT observation.symbol,observation.trade_date FROM (
+                        SELECT symbol,trade_date,content_hash,ROW_NUMBER() OVER (PARTITION BY symbol,trade_date
+                            ORDER BY available_time DESC,id DESC) AS version_rank
+                        FROM quant_data_revision WHERE series='DAILY' AND asset_type=%s AND symbol IN ({placeholders})
+                          AND trade_date BETWEEN %s AND %s AND available_time<=UTC_TIMESTAMP(6)
+                        ) AS observation JOIN quant_data_payload AS payload ON payload.content_hash=observation.content_hash
+                        WHERE observation.version_rank=1 AND COALESCE(JSON_TYPE(JSON_EXTRACT(payload.body,'$.amount')), 'NULL')='NULL'""",
+                        (asset, *symbols, amount_days[0], amount_days[-1]))
+                    present.difference_update((row["symbol"], row["trade_date"].isoformat()) for row in cursor.fetchall())
+                cursor.execute(f"""SELECT observation.symbol, observation.trade_date,
+                    CASE WHEN JSON_EXTRACT(quant_data_payload.body,'$.fullDaySuspended')=CAST('true' AS JSON)
+                        THEN 'SUSPENDED' ELSE 'NOT_LISTED' END AS reason FROM (
                     SELECT symbol,id,trade_date,content_hash,ROW_NUMBER() OVER (PARTITION BY symbol,trade_date
                         ORDER BY available_time DESC,id DESC) AS version_rank
                     FROM quant_data_revision WHERE series='STATUS' AND asset_type=%s AND symbol IN ({placeholders})
@@ -560,15 +851,18 @@ class MySQLStore:
                     ) AS observation JOIN quant_data_payload ON quant_data_payload.content_hash=observation.content_hash
                     WHERE observation.version_rank=1 AND
                     (JSON_EXTRACT(quant_data_payload.body,'$.listed')=CAST('false' AS JSON)
-                     OR JSON_EXTRACT(quant_data_payload.body,'$.suspended')=CAST('true' AS JSON))""",
+                     OR JSON_EXTRACT(quant_data_payload.body,'$.fullDaySuspended')=CAST('true' AS JSON))""",
                     (asset, *symbols, calendar_days[0], calendar_days[-1]))
-                exempt = {(row["symbol"], row["trade_date"].isoformat()) for row in cursor.fetchall()}
+                exempt = {}
+                for row in cursor.fetchall():
+                    exempt.setdefault(row["symbol"], {})[row["trade_date"].isoformat()] = row["reason"]
                 for symbol in symbols:
-                    missing[(asset, symbol)] = [
-                        day for day in calendar_days
-                        if (symbol, day) not in present and (symbol, day) not in exempt
-                    ]
-        return missing
+                    started = listings.get((asset, symbol), calendar_days[0])
+                    excluded = {day: "NOT_LISTED" for day in calendar_days if day < started}
+                    excluded.update(exempt.get(symbol, {}))
+                    expected = [day for day in calendar_days if day not in excluded]
+                    plans[(asset, symbol)] = expected, [day for day in expected if (symbol, day) not in present], excluded
+        return plans
 
     def missing_adjustments(self, symbols: list[str], start: str, end: str) -> dict[str, tuple[str, ...]]:
         """列出实际首根日线仍缺有效锚点的股票复权序列。"""
@@ -590,20 +884,58 @@ class MySQLStore:
             present = {(row["symbol"], row["series"].lower()) for row in cursor.fetchall()}
         return {symbol: tuple(basis for basis in ("qfq", "hfq") if (symbol, basis) not in present) for symbol in symbols}
 
+    def archived_status_counts(self, kind: str, group: str, symbols: list[str], days: list[str]) -> dict[str, int]:
+        """统计窗口内有资格证据的交易日，行情回补不能代替这份证据。"""
+        placeholders = ",".join(["%s"] * len(symbols))
+        selected = set(days)
+        counts = dict.fromkeys(symbols, 0)
+        with self.cursor() as cursor:
+            cursor.execute(f"""SELECT symbol,trade_date FROM quant_data_revision
+                WHERE series='STATUS' AND asset_type=%s AND symbol IN ({placeholders})
+                  AND trade_date BETWEEN %s AND %s AND available_time<=UTC_TIMESTAMP(6)
+                UNION DISTINCT
+                SELECT proof.symbol,revision.trade_date FROM quant_data_revision AS revision
+                JOIN quant_data_payload AS payload ON payload.content_hash=revision.content_hash
+                JOIN JSON_TABLE(payload.body,'$.statuses[*]' COLUMNS (
+                    kind VARCHAR(8) PATH '$[0]', symbol VARCHAR(12) PATH '$[1]'
+                )) AS proof ON proof.kind=revision.asset_type AND proof.symbol IN ({placeholders})
+                WHERE revision.series='UNIVERSE' AND revision.asset_type=%s AND revision.symbol=%s
+                  AND revision.trade_date BETWEEN %s AND %s AND revision.available_time<=UTC_TIMESTAMP(6)""",
+                (kind, *symbols, days[0], days[-1], *symbols, kind, universe_key(group), days[0], days[-1]))
+            for row in cursor.fetchall():
+                if row["trade_date"].isoformat() in selected:
+                    counts[row["symbol"]] += 1
+        return counts
+
     def prune(self, boundary: date) -> bool:
         """分批清理过期数据和任务，保留每个复权序列窗口前的最后生效日。"""
+        cutoff = utc(datetime.combine(boundary, datetime.min.time(), SHANGHAI))
         with self.cursor() as cursor:
             cursor.execute(f"""SELECT target.id FROM quant_data_revision AS target
                 WHERE target.trade_date < %s AND {PRUNE_FACTOR} ORDER BY target.id LIMIT 500""",
-                (boundary, boundary, utc(datetime.combine(boundary, datetime.min.time(), SHANGHAI))))
+                (boundary, boundary, cutoff))
             stale_ids = [(row["id"],) for row in cursor.fetchall()]
             cursor.executemany("DELETE FROM quant_data_revision WHERE id=%s", stale_ids)
-            deleted_contents = cursor.execute("""DELETE FROM quant_data_payload WHERE NOT EXISTS (
-                SELECT 1 FROM quant_data_revision WHERE quant_data_revision.content_hash=quant_data_payload.content_hash)
-                LIMIT 500""")
+
+        with self.cursor() as cursor:
+            cursor.execute("""SELECT payload.content_hash FROM quant_data_payload AS payload WHERE NOT EXISTS (
+                SELECT 1 FROM quant_data_revision WHERE content_hash=payload.content_hash)
+                ORDER BY payload.content_hash LIMIT 500""")
+            orphan_hashes = [row["content_hash"] for row in cursor.fetchall()]
+
+        deleted_contents = 0
+        if orphan_hashes:
+            placeholders = ",".join(["%s"] * len(orphan_hashes))
+            with self.cursor() as cursor:
+                # 候选查询后可能有采集写入，按主键删除时重新检查引用。
+                deleted_contents = cursor.execute(f"""DELETE payload FROM quant_data_payload AS payload FORCE INDEX (PRIMARY)
+                    WHERE payload.content_hash IN ({placeholders}) AND NOT EXISTS (
+                        SELECT 1 FROM quant_data_revision WHERE content_hash=payload.content_hash)""", orphan_hashes)
+
+        with self.cursor() as cursor:
             deleted_jobs = cursor.execute("""DELETE FROM quant_analysis_job WHERE finished_time < %s LIMIT 100""",
-                (utc(datetime.combine(boundary, datetime.min.time(), SHANGHAI)),))
-            return len(stale_ids) == 500 or deleted_contents == 500 or deleted_jobs == 100
+                (cutoff,))
+        return len(stale_ids) == 500 or deleted_contents == 500 or deleted_jobs == 100
 
 
 class PinnedSeries:
@@ -613,11 +945,12 @@ class PinnedSeries:
         self.indexed = indexed
 
     def factor_series_batch(self, kind: str, symbols: list[str], start: str, end: str,
-                            visible: datetime) -> dict[tuple[str, str], list[Revision]]:
+                            visible: datetime, *, status_history: bool = False) -> dict[tuple[str, str], list[Revision]]:
         """提供与在线计算相同的输入形状和日期筛选。"""
         return {(name, symbol): self.series(name, kind, symbol, first, end, visible, anchor=anchor)
                 for symbol in symbols for name, first, anchor in (
-                    ("DAILY", start, False), ("QFQ", start, True), ("STATUS", end, False))}
+                    ("DAILY", start, False), ("QFQ", start, True),
+                    ("STATUS", start if status_history else end, False))}
 
     def series(self, series: str, kind: str, symbol: str, start: str, end: str,
                visible: datetime, *, anchor: bool = False):

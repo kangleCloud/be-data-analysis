@@ -1,10 +1,10 @@
 # 日频研究回测输入与限制
 
-工作台创建 `BACKTEST` 任务，由 Python 从数据库加载固定的历史证券、行情和开盘证据，再调用 AKQuant 0.4.7 日频引擎。用户可选择已归档研究任务或有可比历史状态的自选标的。只支持 `frequency=daily`、`signalTime=close`；第一个交易日的收盘信号最早于下一交易日开盘尝试买入，买入后最早下一交易日卖出。只支持一个资产类型和一个可比组，不同类型或组分别运行。
+工作台创建 `BACKTEST` 任务，由 Python 从数据库加载固定的历史证券、行情和开盘证据，再调用 AKQuant 0.4.7 日频引擎。用户可选择已归档研究任务或有可比历史状态的自选标的。只支持 `frequency=daily`、`signalTime=close`；第一个交易日的收盘信号最早于下一交易日开盘尝试买入，买入后最早下一交易日卖出。证券范围为沪深主板 A 股，比较基准为沪深 300。
 
 ## 请求
 
-- `strategy`：`short`、`medium`、`long`；`assetType`：`STOCK` 或 `ETF`；`group`：非空可比组标识；`dataVersion`、`factorVersion`：非空版本标识。
+- `strategy`：`short`、`medium`、`long`；`assetType` 为 `STOCK`，`group` 为 `MAIN`；`dataVersion`、`factorVersion`：非空版本标识。
 - `coverage`：`calendar`、`universe`、`statuses`、`limits`、`openLiquidity`、`corporateActions`、`benchmark`、`factors` 全为布尔 `true`，同时提供非空 `evidenceVersion`。覆盖状态由后台逐日核验后内部传递给引擎。
 - `costs`：`buyCommission`、`sellCommission`、`sellTax`、`slippage` 均为小于 1 的非负费率，`minCommission` 为单笔最低佣金（元）。不得省略或预置成本。
 - `days`：交易日按日期递增，服务端读取已验证的完整交易日历；每一天提供 `date`、`benchmarkClose`、带时区的 `benchmarkAvailableAt` 和 `items`。

@@ -8,13 +8,13 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
-from app.quant.history import SHANGHAI
+from app.quant.history import SHANGHAI, validate_symbol
 from app.quant.requests import (
-    KINDS, SECTIONS, STATUSES, STRATEGIES, backtest_options_for, owner_text, parameters_for, uuid_text,
+    KINDS, PERIODS, SECTIONS, STATUSES, STRATEGIES, backtest_options_for, bounded_date,
+    coverage_audit_for, owner_text, parameters_for, uuid_text,
 )
-from app.quant.research import supports_replay
+from app.quant.research import QuantResearch, supports_replay
 from app.quant.store import ConflictError, three_year_boundary
-from app.quant.universe import ETF_GROUPS
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
@@ -23,6 +23,7 @@ DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": 
 def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
     """支持 Java 中转的量化任务申请、读取及数据分页。"""
     router = APIRouter(prefix="/internal/quant/v2/jobs", tags=["量化研究任务"])
+    archive = QuantResearch(store, None)
 
     def authorize(token: Annotated[str | None, Header(alias="X-Internal-Token")] = None) -> None:
         expected = settings.stock_monitor_internal_token.get_secret_value()
@@ -68,12 +69,6 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(422, "任务类型或状态筛选无效")
         return db(store.list, owner, pageNum, pageSize, kind, status)
 
-    @router.get("/universe", summary="查看研究支持的 ETF 类别", dependencies=[Depends(authorize)])
-    def universe_options(ownerId: str | None = None) -> dict:
-        if ownerId is not None:
-            identity(ownerId)
-        return {"etfGroups": [{"value": value, "label": label} for value, label in ETF_GROUPS.items()]}
-
     @router.get("/backtest-options", summary="分页查询可回测证券", dependencies=[Depends(authorize)])
     def backtest_options(ownerId: str, assetType: str, group: str, startDate: str, endDate: str,
                          keyword: str = "", pageNum: Annotated[int, Query(ge=1)] = 1,
@@ -84,6 +79,31 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return db(store.backtest_options, *scope, pageNum, pageSize)
+
+    @router.get("/coverage-audit", summary="只读对账指定交易日", dependencies=[Depends(authorize)])
+    def coverage_audit(ownerId: str, tradeDate: str, assetType: str = "STOCK", group: str | None = None,
+                       status: str | None = None, pageNum: Annotated[int, Query(ge=1)] = 1,
+                       pageSize: Annotated[int, Query(ge=1, le=100)] = 20) -> dict:
+        identity(ownerId)
+        try:
+            scope = coverage_audit_for(assetType, group, tradeDate, status, datetime.now(SHANGHAI))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return db(archive.coverage_audit, *scope, pageNum, pageSize)
+
+    @router.get("/minute-archive", summary="只读查询归档分钟行情", dependencies=[Depends(authorize)])
+    def minute_archive(ownerId: str, symbol: str, tradeDate: str, period: int,
+                       pageNum: Annotated[int, Query(ge=1)] = 1,
+                       pageSize: Annotated[int, Query(ge=1, le=100)] = 20) -> dict:
+        identity(ownerId)
+        try:
+            validate_symbol("STOCK", symbol)
+            day = bounded_date(tradeDate, datetime.now(SHANGHAI))
+            if period not in PERIODS:
+                raise ValueError("分钟周期无效")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return db(store.minute_archive, symbol, day, period, pageNum, pageSize)
 
     @router.get("/{job_id}", summary="读取量化任务状态及摘要", dependencies=[Depends(authorize)])
     def detail(job_id: str, ownerId: str) -> dict:
@@ -115,9 +135,13 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
         if symbol is not None and (section != "factors" or not re.fullmatch(r"[0-9]{6}", symbol)):
             raise HTTPException(422, "证券代码筛选仅支持因子结果")
         if section == "marketData":
-            return db(store.market_rows, owner, job, pageNum, pageSize)
-        if strategy is not None or symbol is not None:
-            return db(store.rows, owner, job, section, pageNum, pageSize, strategy, symbol)
-        return db(store.rows, owner, job, section, pageNum, pageSize)
+            page = db(store.market_rows, owner, job, pageNum, pageSize)
+        elif strategy is not None or symbol is not None:
+            page = db(store.rows, owner, job, section, pageNum, pageSize, strategy, symbol)
+        else:
+            page = db(store.rows, owner, job, section, pageNum, pageSize)
+        if section in ("coverage", "candidates", "factors", "marketData", "orders", "trades"):
+            return db(archive.attach_task_security_names, owner, result, page)
+        return page
 
     return router

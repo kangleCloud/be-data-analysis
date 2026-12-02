@@ -1,29 +1,41 @@
-# 新浪盘后量化工作台
+# 盘后量化工作台
 
 ## 职责与运行依赖
 
-Python 负责新浪 AKShare 采集、MySQL 入库、日频因子、回测、任务持久化及 DeepSeek。Java 通过内部接口传递已认证账号并展示结果。Redis 继续负责共享日历、来源执行配额、冷却和限频。量化资产行情由 AKShare 的新浪接口采集，回测由 AKQuant 执行。
+Python 负责行情采集、MySQL 入库、日频因子、回测、任务持久化及 DeepSeek。Java 通过内部接口传递已认证账号并展示结果。Redis 继续负责共享日历、来源执行配额、冷却和限频。日线以 AKShare 新浪为主，沪深主板不复权日线的缺口可由腾讯证券补采。回测由 AKQuant 执行。
 
 使用 Python 3.12、AKShare 1.20.70、AKQuant 0.4.7 及 MySQL 8.0 以上。部署前在独立研究库执行 `sql/quant_research.sql`，为 Python 配置该库读写权限。数据库启用 MySQL 的默认 `caching_sha2_password` 时由 PyMySQL 的 RSA 依赖支持。真实 MySQL 密码和 DeepSeek Key 放私有 `.env.dev` 或 `.env.prod`。配置样例见 `.env.example`。没有设置 `QUANT_MYSQL_HOST` 时，量化 v2 返回未配置，不影响其他采集任务。
 
-日常采集和研究不再依赖逐只配置的证券池。每个交易日收盘后按交易所公开资料生成沪深主板 A 股名单，统一使用 `MAIN` 比较组和 `sh000300` 基准，并保存带来源和可见时间的当日证券状态。科创板、创业板和北交所标的由交易所清单及板块字段排除；ST、*ST、退市整理和停牌标的记录排除原因，资料缺失或冲突时标记待核验，同批证据完整的标的仍可参评。ETF 默认关闭，开启后按 `BROAD`（宽基）或 `THEME`（行业与主题）类别，依据交易所产品资料及拟合指数核验后自动纳入，类别内独立排名。历史日期的整组研究使用当时已冻结的证券池；没有归档池时返回证据缺口。单只补采按代码发起。
+日常采集和研究不再依赖逐只配置的证券池。每个交易日收盘后按交易所公开资料生成沪深主板 A 股名单，统一使用 `MAIN` 比较组和 `sh000300` 基准，并保存带来源和可见时间的当日证券状态。科创板、创业板和北交所标的由交易所清单及板块字段排除；ST、*ST、退市整理和停牌标的记录排除原因，资料缺失或冲突时标记待核验，同批证据完整的标的仍可参评。历史日期的整组研究使用当时已冻结的证券池；没有归档池时返回证据缺口。单只补采按代码发起。
 
-上海时间 17:30 后且共享日历确认当日为交易日才排队系统采集，同一交易日使用稳定申请 UUID。采集先冻结当日证券池（`UNIVERSE` 版本，含成员、资格状态和缺口），再按 121 个交易日预热窗口刷新当日日线、复权锚点和同期基准；首次覆盖空白数据时用同一冻结证券池分批回补三年历史，每批 100 只，任务重领后按已保存进度续跑。深市无停牌公告的标的还要用交易所收盘成交记录确认当日可交易，确认结果作为当日状态证据保存。普通交易日从最早未覆盖日开始补采，有证据的未上市及停牌日不视为缺口。部分标的数据不可用时保留前次记录并报告覆盖。成功提交系统采集结论后在同一事务排队该日隔夜研究，研究完成后再续跑历史回补分片。人工日线可指定代码或日期范围重新比对历史修订，首版以原始收盘日线完成研究。分钟与成交明细仅按需、收盘后采集，实际覆盖取新浪返回窗口。
+上海时间 17:30 后且共享日历确认当日为交易日才排队系统采集，同一交易日使用稳定申请 UUID。每日采集优先复用库内完整日历、冻结证券池和当日资格，先补基准，再核验深市收盘成交并补所需日线及前复权。目标窗口为最近 121 个交易日。同一标的多个缺口合并为一次日线调用，已有覆盖和有明确当日排除证据的标的跳过必要性已消失的请求。新浪日线和复权每波最多四个调用在途，深交所核验最多两个，任务重领后按标的和阶段续跑。采集结论与该日隔夜研究在同一事务提交。
 
-## 清洁重建
+三年初始化由有运行权限的用户在工作台以「历史日线 → 补齐缺口」选择日期范围后启动。每次申请冻结证券池、已核验交易日和日期范围。低优先级任务在同一任务编号内按批处理和续跑，界面显示一条申请和最终结果。
 
-升级时先停止所有旧量化写入者，确认所选库是量化专库。在本仓库根目录通过 MySQL 客户端执行 `source sql/rebuild_quant_research.sql`。脚本仅删除 `quant_analysis_row`、`quant_analysis_job`、`quant_data_revision`、`quant_data_series` 和 `quant_data_payload`，随后用新版 DDL 重建。该动作不可逆，任务、因子、报告与行情证据均需重新生成。全新数据库直接导入 `sql/quant_research.sql`。
+定时增量、历史回补、手动补缺与重新校验都先完成整个任务的新浪阶段，再按断点从腾讯补仍缺的已核验交易日。日历未核实的日期保留缺证状态。已确认全天停牌及上市前免采，部分停牌或范围不明时保留证据和待核验状态。腾讯只读同一证券的原始 `day`，成交量从手换算为股，成交额从万元换算为元。补新浪缺失的成交额要求同日开高低收完全一致，两源成交量均为正，股数绝对差不超过 50 股。原新浪成交量保留，超限、价格冲突和源失败按日期记录。腾讯共享六路全局配额并独立限为两路，每次实际 HTTP 至少间隔一秒。指数、复权、分钟及大单沿用现有来源。
+
+「按日对账」和「查询已归档交易日」只查研究库。用户选择缺口后才提交重新校验任务。「采集最近窗口」按新浪返回的上海时间日期分别归档，各日保留已有时点；任务明细仍展示所选日。新浪大单按指定日期读取，校验证券代码，成交量单位为股，仅供盘后复盘。
+
+验收分别测量日常增量与首次 121 个交易日预热。用日志中的量化 `jobId` 统计「量化HTTP」实际发送事件，用自动采集创建时间和排名完成时间测量总耗时，以三小时为目标，同时核对交易日覆盖和排名。新浪全表行情仍仅供旁路比较，单次函数可能发出多个分页请求；股票日线的日期裁剪发生在日线及股本资料下载后。真实源的覆盖、收盘最终性和性能由现场验证。
+
+## 部署与清洁重建
+
+已有量化库在发布 Python 前执行 `source sql/add_quant_row_indexes.sql`，为候选策略和因子证券代码的分页查询补上索引。沿用原研究库、任务结果和历史证据。新库的初始化脚本已包含这两个索引。
+
+需要清洁重建时，先停止所有旧量化写入者，确认所选库是量化专库。在本仓库根目录通过 MySQL 客户端执行 `source sql/rebuild_quant_research.sql`。脚本仅删除 `quant_analysis_row`、`quant_analysis_job`、`quant_data_revision`、`quant_data_series` 和 `quant_data_payload`，随后用新版 DDL 重建。该动作不可逆，任务、因子、报告与行情证据均需重新生成。全新数据库直接导入 `sql/quant_research.sql`。
 
 启动后可先提交主板日线采集或等待夜间自动任务。用于历史回测的可见时点证据按下文独立导入，重新拉取行情只会记录实际拉取时刻。
 
 ## 数据版本、缺口与回测
 
 - `quant_data_payload` 保存内容去重的 JSON，`quant_data_revision` 保存标的、日期、来源、可见时点及修订链。对同一证券序列使用 MySQL 行锁比较版本。日线只存不复权 OHLCV 和源提供的字段。股票复权因子用 `qfq-factor` 和 `hfq-factor` 独立采集；公式采用新浪固定版口径，前复权以价格除以因子，后复权以价格乘以因子。量额、成交不随复权变化。
-- 新浪日线抓取以实际观察时间作为已知可见时间，历史行情下载日期不回填为市场当时的可见时间。ETF 日线成交额缺少一致性证据时留空，股票按已校验来源字段保存。即使行情已回补，缺乏历史资产状态、可见时间、基准或成交量证据仍会降低质量。分钟/逐笔的有限覆盖和空返回不代表完整交易日或零成交。
-- 可从有依据的历史文件补充状态、权益、交易日历和模拟成交证据。导入前应独立核对证据出处、时间和单位，程序只能验证结构及交易口径。未知 ETF 组别、基准、无权益事件声明、涨跌停或开盘可成交量均不从行情推算。导入的历史 OHLCV 在进行回测前须核验成交量单位为股或份。
+- 上游日线抓取以实际观察时间作为已知可见时间，历史行情下载日期不回填为市场当时的可见时间。股票成交额按已校验来源保存，缺少一致性证据时留空。即使行情已回补，缺乏历史资产状态、可见时间、基准或成交量证据仍会降低质量。分钟/逐笔的有限覆盖和空返回不代表完整交易日或零成交。
+- 日线修订保留价格行的 `source`、`sourceFunction` 与实际观察时间。跨源补额另保存 `amountSource`、`amountObservedAt`、`amountSourceVolume`（腾讯股数）和 `amountVolumeDifference`（腾讯减新浪股数，保留正负）。其修订从所需证据均已可见时生效。`sourceCounts` 按价格来源统计本次新保存的修订，`amountSupplementCount` 单列补额次数，`remainingGapCount` 只计仍缺数据的应采日期。`fallbackFailures` 记录仍未补齐的日期和原因。
+- 可从有依据的历史文件补充状态、权益、交易日历和模拟成交证据。导入前应独立核对证据出处、时间和单位，程序只能验证结构及交易口径。基准、无权益事件声明、涨跌停或开盘可成交量均不从行情推算。导入的历史 OHLCV 在进行回测前须核验股票成交量单位为股。
 - 因子使用同日可见的数据，先筛选再同策略同组比较。回测仅支持现有日频规则及三段时间区间，对无法确证权益或开盘的区间输出原因。AKQuant 策略适配器目前不支持分红等权益入账。
+- 新研究归档覆盖规则 `1.1.0`。已核验上市日前与确认全天停牌的交易日免采，复牌后重新计算连续窗口。缺少应交易日行情或必需基准、前复权、成交额证据时，显示缺口或待核验。证据齐全但观察天数不足时显示观察期未满，满足自身窗口的策略仍可参评。已确认 ST、*ST 和退市整理的证券显示风险状态并排除排名。归档保留计算使用的状态修订号，旧研究重放仍使用原规则。
 - 行情按上海交易日期滚动保留三个自然年，保留窗口起点所需的前序复权锚点。任务及结果明细按完成日期保留三年。后台以小批量清理，输入到期后原报告可读，无法再按原版本重放。
-- 夜间自动计算当前交易日。数据修订只在其可见时间之后影响新的计算；夜间自动研究的可见截止取任务实际开始时刻，即使采集跨过零点完成，也能用该交易日收盘后的完整数据计算，手动提交的历史日期研究仍以该日末为截止。若新补充的是具备原始可见时间的证据，可以人工重新申请对应的历史研究日期以比较修订版。代码策略版本更新后新申请使用新公式。旧结果始终保存旧版本及其证据；目前没有全历史批量重新排队。
+- 夜间自动研究固定采集完成时刻为可见截止。手动提交的普通历史研究仍以研究日末为截止。经证据补采的受控重算继续使用原研究日及固定范围，可指定更晚的证据截止，结果标注 `recomputedAfterBackfill` 和 `signalAt`。只纳入研究日及之前的交易数据，旧结果和重放输入继续保留。
 
 可信历史证据使用本地命令导入：
 
@@ -35,8 +47,8 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 
 | series | body | 约束 |
 | --- | --- | --- |
-| `UNIVERSE` | `group`、`complete: true`、`members`（每项含 `symbol` 和 `benchmark`） | 类型为 `STOCK` 或 `ETF`，顶层证券代码为空。成员须来自该研究日的完整、已核验范围。 |
-| `STATUS` | `listed`、`st`、`suspended` 三个布尔值，以及 `group`、`benchmark` | 每交易日的历史状态。需要参与回测时应当在开盘前可见。 |
+| `UNIVERSE` | `group`、`complete: true`、`members`（每项含 `symbol` 和 `benchmark`）及可选的成员 `listingDate`、`securityName` | 类型为 `STOCK`，组为 `MAIN`，基准为 `sh000300`，顶层证券代码为空。成员须来自该研究日的完整、已核验范围，上市日和证券简称须有正式出处。 |
+| `STATUS` | `listed`、`st`、`suspended` 三个布尔值，`group`、`benchmark`，以及可选的 `fullDaySuspended` | 沪深主板股票每交易日的历史状态，组为 `MAIN`。仅有明确全天停牌证据时填 `fullDaySuspended: true`，未知时省略。需要参与回测时应当在开盘前可见。 |
 | `DAILY` | `open`、`high`、`low`、`close`、`volume`。可选 `amount`、`turnover` | 价格未复权，时间真实可追溯。 |
 | `QFQ`、`HFQ` | `factor` 正数 | 使用对应新浪因子口径，附公开生效日期及可见时间。 |
 | `ACTIONS` | 事件数组，有事件时包含 `type`，已确认无事件时为空数组 | 缺记录表示未知，不能默认确认无事件。 |
@@ -46,21 +58,24 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 
 手动研究固定使用申请的 `asOf`。历史日的信号截止为该日上海时间 23:59:59，只读取该时点前可见的版本。补齐历史日时，需导入当日证券池、成员历史状态与交易日历，并保证用于因子的日线、复权与基准证据在信号截止前可见。证券池成员资格与 `STATUS` 分别验证。今天采集的名单或行情保留实际采集时点，不能填作历史可见证据；`availableAt` 要来自可核验来源的原始发布时间。
 
+自动证券池归档当日股票的官方简称和基准指数名称。任务明细优先读取任务固定的证券池名称。未固定证券池且范围和研究日明确时，只查该日截至任务截止前可见的证券池。对账显示该日可见的名称。历史快照没有简称时，接口省略 `securityName`，工作台可显示 `—`。
+
 ## 内部异步契约
 
 所有路径均位于 `/internal/quant/v2/jobs`，使用 `X-Internal-Token`。请求和结果均为原始 JSON。查询带 Java 转发的 `ownerId`。手动任务按账户隔离，系统发布的任务可由获授权的业务用户查询。
 
 - `POST /internal/quant/v2/jobs` 接收 `{requestId, ownerId, kind, parameters}`。同账户同小写 UUID 与同请求返回同一任务，不同请求返回 409。成功接收返回 202。
 - `GET /internal/quant/v2/jobs` 接收 `ownerId,pageNum,pageSize,kind?,status?`。详情为 `GET /internal/quant/v2/jobs/{jobId}`。任务状态为 `QUEUED`、`RUNNING`、`SUCCEEDED`、`FAILED`，数据质量独立于任务完成状态。研究任务在提交、列表和详情中返回原申请的 `researchDate`，已完成的重放任务按归档结果返回研究日。未知或非本人任务返回 404。
-- `GET /internal/quant/v2/jobs/{jobId}/rows` 支持 `ownerId,pageNum,pageSize,section?`，候选区段可传 `strategy`，因子区段可传 `symbol`，返回 `{list,total}`。分区为 `coverage`、`marketData`、`candidates`、`factors`、`orders`、`trades`、`equity` 和 `evidence`。原始行情明细按不可变数据版本读取，不复制到任务明细表。日线明细以原始 OHLC 为主，采集版本保存了相应因子时附动态计算的 `qfq` 和 `hfq` 价格对象。
-- `GET /internal/quant/v2/jobs/universe` 返回当前支持的 ETF 类别 `etfGroups`，每项含 `value` 和 `label`。
-- `GET /internal/quant/v2/jobs/backtest-options` 接收 `ownerId,assetType,group,startDate,endDate,keyword?,pageNum,pageSize`，返回 `{list,total}`。按历史开盘可见状态筛选证券。每项的 `startDate`、`endDate` 是目录内观测到的覆盖边界，回测仍会逐日校验。
+- `GET /internal/quant/v2/jobs/{jobId}/rows` 支持 `ownerId,pageNum,pageSize,section?`，候选区段可传 `strategy`，因子区段可传 `symbol`，返回 `{list,total}`。分区为 `coverage`、`marketData`、`candidates`、`factors`、`orders`、`trades`、`equity` 和 `evidence`。日线明细按任务归档的修订读取原始 OHLC、价格来源及可见时间，存在跨源成交额时附 `amountSource`，存在相应因子时附 `qfq` 和 `hfq` 价格对象。
+- `GET /internal/quant/v2/jobs/backtest-options` 接收 `ownerId,assetType,group,startDate,endDate,keyword?,pageNum,pageSize`，返回 `{list,total}`。范围固定为 `assetType=STOCK&group=MAIN`，按历史开盘可见状态筛选证券。每项的 `startDate`、`endDate` 是目录内观测到的覆盖边界，回测仍会逐日校验。
+- `GET /internal/quant/v2/jobs/coverage-audit` 接收 `ownerId,tradeDate,assetType?,group?,status?,pageNum,pageSize`，返回 `{list,total,tradeDate,scopeStatus}`。可选范围参数为 `assetType=STOCK` 和 `group=MAIN`。状态为 `COVERED`、`EXEMPT`、`GAP`、`UNVERIFIED` 或 `RISK`。证券池中的指数基准作为独立行返回。范围状态区分可对账、非交易日、缺日历和缺证券池。
+- `GET /internal/quant/v2/jobs/minute-archive` 接收 `ownerId,symbol,tradeDate,period,pageNum,pageSize`，返回页数据、实际首末条、来源和 `LIMITED` 或 `UNAVAILABLE`。请求过程只读取已归档版本。
 
 | kind | parameters | 用途 |
 | --- | --- | --- |
-| `COLLECT` | `{dataType:"DAILY",mode?,assetType?,group?,symbol?,startDate?,endDate?}` 或 `{dataType:"MINUTE"或"TRADES",assetType:"STOCK",symbol,tradeDate,period?}` | 日线的开始与结束日期成对传入，指数须传证券代码。默认 `FILL_GAPS` 只写缺口，`RECHECK` 重新核对指定区间并在内容变化时新增修订。日线结果使用 `requestedStartDate`、`requestedEndDate`、`coverageFrom`、`coverageTo`。分钟周期为 1/5/15/30/60。 |
-| `RESEARCH` | `{asOf,strategy?,assetType?,group?}` | 对该日冻结的自动证券池生成隔夜候选。股票省略参数即为沪深主板；ETF 须传类别。 |
-| `BACKTEST` | `{assetType,group,strategy,sampleIn,validation,sampleOut,costs,sourceJobId 或 symbols}` | 时间段各传 `{startDate,endDate}`，成本传佣金、最低佣金、卖出税费和滑点。选择本人或公开的归档研究任务，或传入自选的证券代码。归档证券池必须在样本内首日开盘前可见。回测使用同一资产类型、可比组和基准，首领任务时固定范围。 |
+| `COLLECT` | `{dataType:"DAILY",mode?,assetType?,group?,symbol?,symbols?,startDate?,endDate?}` 或 `{dataType:"MINUTE"或"TRADES",assetType:"STOCK",symbol,tradeDate,period?}` | 日线支持主板股票和显式指定代码的指数，整组补采使用主板股票。起止日期成对传入。默认 `FILL_GAPS` 只写缺口，`RECHECK` 重新核对并按变化追加修订。批量 `RECHECK` 的同类 `symbols` 与 `symbol` 互斥，且须明确起止日期。分钟周期为 1/5/15/30/60。采集结果保留所选日期、实际首末条和来源，分钟有已知源窗口时额外记录源窗口。 |
+| `RESEARCH` | `{asOf,strategy?,assetType?,group?}` | 对该日冻结的自动证券池生成隔夜候选。范围为 `STOCK/MAIN`，可省略。 |
+| `BACKTEST` | `{assetType,group,strategy,sampleIn,validation,sampleOut,costs,sourceJobId 或 symbols}` | 时间段各传 `{startDate,endDate}`，成本传佣金、最低佣金、卖出税费和滑点。选择本人或公开的归档研究任务，或传入自选的证券代码。归档证券池必须在样本内首日开盘前可见。回测使用 `STOCK/MAIN` 和 `sh000300` 基准，首领任务时固定范围。 |
 | `AI_ANALYSIS` | `{resultJobId,symbol?}` | 解读本人或公开系统结果。单标的解读仅用于选股研究。 |
 
 `RESEARCH` 结果直接给出 `universeCount`（研究池标的）、`verifiedCount`（通过资格核验）、`insufficientDataCount`（数据不足）和 `eligibleCount`（入选），`strategyCounts` 分别记录各策略的 `candidateCount` 与 `eligibleCount`。候选分页的 `total` 覆盖所选策略的全部结果，不随单页截断；`reasons` 区分「无合格候选」与「覆盖不足」。历史批次沿用归档的证券池和数据版本查询或重放。
