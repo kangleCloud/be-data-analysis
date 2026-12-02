@@ -198,7 +198,7 @@ class MySQLStore:
             return {"list": [self._job(row) for row in cursor.fetchall()], "total": total}
 
     def rows(self, owner: str, job_id: str, section: str, page: int, size: int,
-             strategy: str | None = None, symbol: str | None = None) -> dict:
+             strategy: str | None = None, symbol: str | None = None, keyword: str = "") -> dict:
         """按任务和结果分区分页读取持久化结果。"""
         args = job_id, owner, section
         condition = "r.job_id=%s AND j.owner_id IN (%s,'SYSTEM') AND r.section=%s"
@@ -208,6 +208,15 @@ class MySQLStore:
         if symbol is not None:
             condition += " AND r.symbol_key=%s"
             args += (symbol,)
+        if keyword:
+            if keyword.isascii() and keyword.isdecimal():
+                condition += " AND r.body->>'$.symbol' LIKE %s"
+                args += (keyword + "%",)
+            else:
+                condition += """ AND LOCATE(%s, COALESCE(r.security_name,
+                    CASE WHEN JSON_TYPE(JSON_EXTRACT(r.body,'$.securityName'))='STRING'
+                         THEN r.body->>'$.securityName' END))>0"""
+                args += (keyword,)
         with self.cursor() as cursor:
             cursor.execute(f"""SELECT COUNT(*) AS total FROM quant_analysis_row AS r
                 JOIN quant_analysis_job AS j ON j.job_id=r.job_id WHERE {condition}""", args)

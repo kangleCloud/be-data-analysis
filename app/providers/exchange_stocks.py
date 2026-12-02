@@ -72,7 +72,8 @@ class ExchangeStockProvider:
     def __init__(self, timeout_seconds: int = 15, source: Any = None, *, executor: Any = None, mode: str = "auto") -> None:
         self._source = source
         self.mode = mode
-        self.executor = executor if executor is not None else (None if source is not None else SourceExecutor.configured(timeout_seconds, lane="reference", mode=mode))
+        self.executor = executor if executor is not None else (None if source is not None else SourceExecutor.configured(
+            timeout_seconds, lane="market-reference", mode=mode, business="market"))
         self._timeout_seconds = timeout_seconds
 
     def _frame(self, function: str, group: str, parameters: dict, *, combination: str) -> Any:

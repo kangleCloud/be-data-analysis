@@ -57,19 +57,30 @@ class FundamentalStore:
                     (symbol, start_utc, cutoff_utc))
                 complete = cursor.fetchone() is None
             disclosed = self._report_dates(cursor, symbol)
+        report = self._report_at(symbol, as_of, cutoff, disclosed)
+        result = {"symbol": symbol, "signalAt": signal_at, "report": report,
+                  "announcementStatus": "AVAILABLE" if complete else "UNAVAILABLE",
+                  "announcements": [notice for notice, _ in notices], "risks": notice_risks(notices)}
+        if report is None:
+            now = datetime.now(SHANGHAI)
+            latest = self._report_at(symbol, now.date().isoformat(), now, disclosed)
+            if latest is not None:
+                result["latestReport"] = latest
+        return result
+
+    def _report_at(self, symbol: str, period_end: str, cutoff: datetime,
+                   disclosed: dict[str, tuple[str, datetime | None]]) -> dict | None:
         reports = self.database.series(REPORT_SERIES, "STOCK", symbol,
-            three_year_boundary(cutoff.date()).isoformat(), as_of, cutoff)
-        report = None
+            three_year_boundary(cutoff.date()).isoformat(), period_end, cutoff)
+        cutoff_utc = utc(cutoff)
         for version in reversed(reports):
             timing = disclosed.get(version.trade_date)
             if timing is None or timing[1] is not None and timing[1] <= cutoff_utc:
                 report = {**version.body, "capturedAt": version.captured_at}
                 if timing is not None:
                     report["announcedAt"] = timing[0]
-                break
-        return {"symbol": symbol, "signalAt": signal_at, "report": report,
-                "announcementStatus": "AVAILABLE" if complete else "UNAVAILABLE",
-                "announcements": [notice for notice, _ in notices], "risks": notice_risks(notices)}
+                return report
+        return None
 
     def quant_active(self, *, include_fundamentals: bool = False) -> bool:
         """把后台数据库任务的运行及等待机会留给采集和排名。"""

@@ -8,7 +8,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
-from app.quant.fundamental_preview import FundamentalPreview, PreviewRateLimited, PreviewUnavailable
+from app.quant.fundamental_preview import FundamentalPreview, PreviewUnavailable
 from app.quant.fundamental_store import FundamentalStore
 from app.quant.history import SHANGHAI, validate_symbol
 from app.quant.requests import (
@@ -22,12 +22,12 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
 
 
-def create_quant_jobs_router(settings: Any, store: Any, *, redis_factory=None) -> APIRouter:
+def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
     """支持 Java 中转的量化任务申请、读取及数据分页。"""
     router = APIRouter(prefix="/internal/quant/v2/jobs", tags=["量化研究任务"])
     archive = QuantResearch(store, None)
     fundamentals = FundamentalStore(store)
-    preview = FundamentalPreview(settings, redis_factory=redis_factory)
+    preview = FundamentalPreview(settings)
 
     def authenticate(token: Annotated[str | None, Header(alias="X-Internal-Token")] = None) -> None:
         expected = settings.stock_monitor_internal_token.get_secret_value()
@@ -120,9 +120,6 @@ def create_quant_jobs_router(settings: Any, store: Any, *, redis_factory=None) -
             raise HTTPException(422, str(exc)) from exc
         try:
             return preview.read(symbol)
-        except PreviewRateLimited as exc:
-            raise HTTPException(429, "基本面实时核验过于频繁",
-                                headers={"Retry-After": str(exc.retry_after)}) from exc
         except PreviewUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
 
@@ -155,7 +152,8 @@ def create_quant_jobs_router(settings: Any, store: Any, *, redis_factory=None) -
     @router.get("/{job_id}/rows", summary="分页查看原始行情或量化结果明细", dependencies=[Depends(authorize)])
     def rows(job_id: str, ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
              pageSize: Annotated[int, Query(ge=1, le=100)] = 20, section: str | None = None,
-             strategy: str | None = None, symbol: str | None = None) -> dict:
+             strategy: str | None = None, symbol: str | None = None,
+             keyword: Annotated[str | None, Query(max_length=100)] = None) -> dict:
         owner, job = identity(ownerId, job_id)
         result = db(store.get, owner, job)
         if result is None:
@@ -167,6 +165,11 @@ def create_quant_jobs_router(settings: Any, store: Any, *, redis_factory=None) -
             raise HTTPException(422, "策略筛选仅支持候选结果")
         if symbol is not None and (section != "factors" or not re.fullmatch(r"[0-9]{6}", symbol)):
             raise HTTPException(422, "证券代码筛选仅支持因子结果")
+        keyword = keyword.strip() if keyword is not None else ""
+        if keyword:
+            if section != "candidates":
+                raise HTTPException(422, "证券关键词筛选仅支持候选结果")
+            return db(store.rows, owner, job, section, pageNum, pageSize, strategy, symbol, keyword)
         if section == "marketData":
             return db(store.market_rows, owner, job, pageNum, pageSize)
         if strategy is not None or symbol is not None:

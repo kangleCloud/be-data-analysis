@@ -36,5 +36,5 @@ if __name__ == "__main__" and not __package__:
 
 import akshare as ak
 
-stock_zh_a_daily_qfq_df = ak.stock_zh_a_hist_sina(symbol="sz000001", start_date="19910403", end_date="20231027", adjust="qfq")
-print(stock_zh_a_daily_qfq_df)
+stock_balance_sheet_ths_df = ak.stock_balance_sheet_ths(symbol="603236", indicator="一季度")
+print(stock_balance_sheet_ths_df)

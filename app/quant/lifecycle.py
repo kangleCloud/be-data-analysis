@@ -1,0 +1,68 @@
+"""量化任务、盘后日程和基本面补采的服务生命周期。"""
+
+import asyncio
+from contextlib import ExitStack, asynccontextmanager
+import logging
+
+from app.calendar.service import AkShareCalendarSource
+from app.core.config import Settings
+from app.core.logging import log_failure
+from app.providers.akshare_fundamentals import AkShareFundamentalProvider
+from app.providers.akshare_quant import AkShareQuantProvider
+from app.providers.exchange_quant_universe import ExchangeQuantUniverseProvider
+from app.quant.fundamental_store import FundamentalStore
+from app.quant.fundamental_worker import FundamentalWorker
+from app.quant.research import QuantResearch
+from app.quant.store import MySQLStore
+from app.quant.universe import DailyUniverse
+from app.quant.worker import QuantWorker
+from app.runtime.source_execution import SourceExecutor
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _stop(name, action) -> None:
+    try:
+        action()
+    except Exception as exc:
+        log_failure(LOGGER, name, exc)
+
+
+@asynccontextmanager
+async def quant_lifecycle(settings: Settings, store: MySQLStore | None):
+    """量化启动或关闭异常不影响盘中调度和 HTTP 接口。"""
+    cleanup = ExitStack()
+    try:
+        if store is not None:
+            source_url = settings.redis_url.get_secret_value()
+            timeout = settings.source_timeout_seconds
+            executor = SourceExecutor(source_url, timeout, business="quant")
+            client = executor.control.client
+            cleanup.callback(_stop, "quant-redis", client.close)
+            cleanup.callback(_stop, "quant-source", executor.stop)
+            calendar_executor = SourceExecutor(source_url, timeout, client=client, lane="calendar", business="market")
+            cleanup.callback(_stop, "quant-calendar-call", calendar_executor.stop)
+            provider = AkShareQuantProvider(timeout, executor=executor,
+                                           calendar_source=AkShareCalendarSource(timeout, executor=calendar_executor))
+            universe = DailyUniverse(ExchangeQuantUniverseProvider(timeout, executor=executor))
+            worker = QuantWorker(settings, store, QuantResearch(store, provider, daily_universe=universe), client)
+            executor.parent_cancel = calendar_executor.parent_cancel = worker.stopped
+            cleanup.callback(_stop, "quant-worker", worker.stop)
+            worker.start()
+
+            fundamental_executor = SourceExecutor(source_url, timeout, client=client,
+                                                  lane="fundamentals", business="quant")
+            cleanup.callback(_stop, "quant-fundamental-source", fundamental_executor.stop)
+            fundamentals = FundamentalWorker(FundamentalStore(store),
+                AkShareFundamentalProvider(timeout, fundamental_executor))
+            fundamental_executor.parent_cancel = fundamentals.stopped
+            cleanup.callback(_stop, "quant-fundamental-worker", fundamentals.stop)
+            fundamentals.start()
+    except Exception as exc:
+        log_failure(LOGGER, "quant-start", exc)
+        await asyncio.to_thread(cleanup.close)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(cleanup.close)

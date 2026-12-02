@@ -8,7 +8,7 @@ from uuid import uuid4
 QUOTES_ENTRY_KEY = 'stock:source-control:v1:entry:quotes'
 FUNDS_ENTRY_KEY = 'stock:source-control:v1:entry:funds'
 ENTRY_KEYS = {name: (f'stock:source-control:v1:entry:{name}',)
-              for name in ('quotes', 'funds', 'monitor', 'etf', 'calendar', 'reference', 'fundamentals')}
+              for name in ('quotes', 'funds', 'monitor', 'etf', 'calendar', 'market-reference', 'reference', 'fundamentals')}
 ENTRY_KEYS['market'] = (QUOTES_ENTRY_KEY, FUNDS_ENTRY_KEY)
 _ENTRY = ContextVar('collection_entries', default=())
 RENEW_SECONDS = 10

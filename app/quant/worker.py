@@ -14,7 +14,7 @@ from app.quant.pool import Instrument
 from app.quant.requests import parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
 from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
-from app.runtime.source_execution import quant_job_id
+from app.runtime.source_execution import CLEANUP_SECONDS, quant_job_id
 
 LOGGER = logging.getLogger(__name__)
 SYSTEM = "SYSTEM"
@@ -48,9 +48,12 @@ class QuantWorker:
         """停止领取，正在执行的任务失去续约后可在下次启动重新领取。"""
         self.stopped.set()
         self.schedule_stopped.set()
+        executor = getattr(getattr(self.research, "provider", None), "executor", None)
+        if executor is not None:
+            executor.stop()
         for thread in (self._thread, self._scheduler):
-            if thread:
-                thread.join(timeout=1)
+            if thread and thread.ident is not None:
+                thread.join(timeout=CLEANUP_SECONDS + 1 if thread is self._thread else 1)
 
     def schedule_once(self, now: datetime) -> None:
         """仅对共享日历已确认、已经到了采集时间的交易日入队。"""

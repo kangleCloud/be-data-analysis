@@ -30,26 +30,33 @@ LOGGER = logging.getLogger(__name__)
 quant_job_id: ContextVar[str | None] = ContextVar("quant_job_id", default=None)
 PREFIX = "stock:source-control:v1:"
 GLOBAL_LIMIT = 6
+BUSINESS_LIMITS = {"market": 4, "quant": 4}
 SOURCE_LIMITS = {"ths": 3, "xq": 3, "sina": 4, "tencent": 2, "sse": 2, "szse": 2, "bse": 2, "cninfo": 1}
 LEASE_SECONDS = 30
 RENEW_SECONDS = 10
 CLEANUP_SECONDS = 2
 GROUPS = set(SOURCE_LIMITS)
+QuotaKeys = tuple[str, str, str]
+SOURCE_PROTOCOL_MISMATCH = "SOURCE_PROTOCOL_MISMATCH"
 ACQUIRE_SCRIPT = """
-local g, s = nil, nil
-for i=1,tonumber(ARGV[3]) do if redis.call('exists', KEYS[i]) == 0 then g=i; break end end
-for i=tonumber(ARGV[3])+1,#KEYS do if redis.call('exists', KEYS[i]) == 0 then s=i; break end end
-if not g or not s then return {} end
+local g, s, b = nil, nil, nil
+local end_global, end_source = tonumber(ARGV[3]), tonumber(ARGV[4])
+for i=1,end_global do if redis.call('exists', KEYS[i]) == 0 then g=i; break end end
+for i=end_global+1,end_source do if redis.call('exists', KEYS[i]) == 0 then s=i; break end end
+for i=end_source+1,#KEYS do if redis.call('exists', KEYS[i]) == 0 then b=i; break end end
+if not g or not s or not b then return {} end
 redis.call('set', KEYS[g], ARGV[1], 'EX', ARGV[2])
 redis.call('set', KEYS[s], ARGV[1], 'EX', ARGV[2])
-return {g,s}
+redis.call('set', KEYS[b], ARGV[1], 'EX', ARGV[2])
+return {g,s,b}
 """
 RENEW_SCRIPT = """
-if redis.call('get', KEYS[1]) ~= ARGV[1] or redis.call('get', KEYS[2]) ~= ARGV[1] then return 0 end
-redis.call('expire', KEYS[1], ARGV[2]); redis.call('expire', KEYS[2], ARGV[2]); return 1
+for i=1,#KEYS do if redis.call('get', KEYS[i]) ~= ARGV[1] then return 0 end end
+for i=1,#KEYS do redis.call('expire', KEYS[i], ARGV[2]) end
+return 1
 """
 RELEASE_SCRIPT = """
-for i=1,2 do if redis.call('get', KEYS[i]) == ARGV[1] then redis.call('del', KEYS[i]) end end
+for i=1,#KEYS do if redis.call('get', KEYS[i]) == ARGV[1] then redis.call('del', KEYS[i]) end end
 return 1
 """
 TASK_RENEW_SCRIPT = """
@@ -57,35 +64,35 @@ if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
 return redis.call('expire', KEYS[1], ARGV[2])
 """
 RATE_SCRIPT = """
-if ARGV[6] ~= 'manual' and (redis.call('get', KEYS[1]) ~= ARGV[1] or redis.call('get', KEYS[2]) ~= ARGV[1]) then return {-1,0} end
-if ARGV[4] ~= '' and redis.call('get', KEYS[5]) ~= ARGV[4] then return {-1,0} end
-for i=8+tonumber(ARGV[7]),#KEYS do if redis.call('exists', KEYS[i]) == 1 then return {-2,redis.call('ttl', KEYS[i])} end end
-local interval = tonumber(ARGV[5])
-local owner = interval > 0 and redis.call('get', KEYS[6]) or false
-if owner and owner ~= ARGV[8] then return {-3,redis.call('pttl', KEYS[6])} end
+for i=1,3 do if redis.call('get', KEYS[i]) ~= ARGV[1] then return {-1,0} end end
+if ARGV[4] ~= '' and redis.call('get', KEYS[6]) ~= ARGV[4] then return {-1,0} end
+local interval, batch_keys = tonumber(ARGV[5]), tonumber(ARGV[6])
+for i=9+batch_keys,#KEYS do if redis.call('exists', KEYS[i]) == 1 then return {-2,redis.call('ttl',KEYS[i])} end end
+local owner = interval > 0 and redis.call('get', KEYS[7]) or false
+if owner and owner ~= ARGV[7] then return {-3,redis.call('pttl', KEYS[7])} end
 if interval > 0 then
-  for i=8,7+tonumber(ARGV[7]) do
+  for i=9,8+batch_keys do
     local batch_owner=redis.call('get',KEYS[i])
     if batch_owner and batch_owner ~= ARGV[4] then return {-3,redis.call('pttl',KEYS[i])} end
   end
 end
 local t=redis.call('TIME'); local now=t[1]*1000+math.floor(t[2]/1000)
-local a=tonumber(redis.call('get', KEYS[3]) or '0')
-local b=tonumber(redis.call('get', KEYS[4]) or '0')
+local a=tonumber(redis.call('get', KEYS[4]) or '0')
+local b=tonumber(redis.call('get', KEYS[5]) or '0')
 local remaining=math.max(a,b)-now
 if remaining > 0 then return {0,remaining} end
 local elapsed=-1
 if interval > 0 and not owner then
-  local previous=redis.call('get',KEYS[7])
+  local previous=redis.call('get',KEYS[8])
   if previous then elapsed=now-tonumber(previous) end
-  redis.call('set',KEYS[7],now,'EX',86400)
-  redis.call('set', KEYS[6], ARGV[8], 'EX', interval)
-  for i=8,7+tonumber(ARGV[7]) do
+  redis.call('set',KEYS[8],now,'EX',86400)
+  redis.call('set', KEYS[7], ARGV[7], 'EX', interval)
+  for i=9,8+batch_keys do
     if not redis.call('get',KEYS[i]) then redis.call('set',KEYS[i],ARGV[4],'EX',interval) end
   end
 end
-redis.call('set', KEYS[3], now+tonumber(ARGV[2]), 'PX', 30000)
-redis.call('set', KEYS[4], now+tonumber(ARGV[3]), 'PX', 30000)
+redis.call('set', KEYS[4], now+tonumber(ARGV[2]), 'PX', 30000)
+redis.call('set', KEYS[5], now+tonumber(ARGV[3]), 'PX', 30000)
 return {1,0,elapsed}
 """
 
@@ -96,7 +103,7 @@ class SourceControlError(RuntimeError):
     def __init__(self, message: str, *, metadata: dict[str, Any] | None = None,
                  reason: str | None = None) -> None:
         super().__init__(message)
-        self.control_reason = reason
+        self.control_reason = reason or (metadata.get("reason") if metadata is not None else None)
         if metadata is not None:
             self.exception_type = metadata["exception_type"]
             self.root_type = metadata["root_type"]
@@ -163,6 +170,7 @@ class SourceCall:
     batch_interval_keys: tuple[str, ...] = ()
     entry_lane: str | None = None
     quant_job_id: str | None = None
+    business: str = "market"
 
 
 def _public_symbol(call: SourceCall) -> str | None:
@@ -177,42 +185,46 @@ class SourceControl:
     def __init__(self, client: Any) -> None:
         self.client = client
 
-    def acquire(self, group: str, token: str) -> tuple[str, str] | None:
-        keys = [f"{PREFIX}slot:global:{i}" for i in range(GLOBAL_LIMIT)] + [
-            f"{PREFIX}slot:{group}:{i}" for i in range(SOURCE_LIMITS[group])]
-        result = self.client.eval(ACQUIRE_SCRIPT, len(keys), *keys, token, LEASE_SECONDS, GLOBAL_LIMIT)
-        return (keys[result[0]-1], keys[result[1]-1]) if result else None
+    @staticmethod
+    def _slot_keys(group: str, business: str) -> list[str]:
+        return [
+            *(f"{PREFIX}slot:global:{i}" for i in range(GLOBAL_LIMIT)),
+            *(f"{PREFIX}slot:{group}:{i}" for i in range(SOURCE_LIMITS[group])),
+            *(f"{PREFIX}slot:business:{business}:{i}" for i in range(BUSINESS_LIMITS[business])),
+        ]
 
-    def release_extra(self, group: str, token: str) -> None:
+    def acquire(self, group: str, token: str, *, business: str = "market") -> QuotaKeys | None:
+        keys = self._slot_keys(group, business)
+        result = self.client.eval(ACQUIRE_SCRIPT, len(keys), *keys, token, LEASE_SECONDS,
+                                  GLOBAL_LIMIT, GLOBAL_LIMIT + SOURCE_LIMITS[group])
+        return (keys[result[0]-1], keys[result[1]-1], keys[result[2]-1]) if result else None
+
+    def release_extra(self, group: str, token: str, *, business: str) -> None:
         # 源进程被TERM/KILL时，其分页线程来不及finally；回收后才清除额外名额。
-        keys = [f"{PREFIX}slot:global:{i}" for i in range(GLOBAL_LIMIT)] + [
-            f"{PREFIX}slot:{group}:{i}" for i in range(SOURCE_LIMITS[group])]
-        self.client.eval("for i=1,#KEYS do if redis.call('get',KEYS[i]) == ARGV[1] then redis.call('del',KEYS[i]) end end return 1",
-                         len(keys), *keys, token+":page")
+        keys = self._slot_keys(group, business)
+        self.client.eval(RELEASE_SCRIPT, len(keys), *keys, token+":page")
 
-    def renew(self, keys: tuple[str, str], token: str) -> None:
-        if not self.client.eval(RENEW_SCRIPT, 2, *keys, token, LEASE_SECONDS):
+    def renew(self, keys: QuotaKeys, token: str) -> None:
+        if not self.client.eval(RENEW_SCRIPT, len(keys), *keys, token, LEASE_SECONDS):
             raise SourceControlError("源调用配额已失效", reason="QUOTA_LEASE_INVALID")
 
-    def release(self, keys: tuple[str, str], token: str) -> None:
-        self.client.eval(RELEASE_SCRIPT, 2, *keys, token)
+    def release(self, keys: QuotaKeys, token: str) -> None:
+        self.client.eval(RELEASE_SCRIPT, len(keys), *keys, token)
 
-    def check(self, keys: tuple[str, str] | None, token: str,
+    def check(self, keys: QuotaKeys, token: str,
               guard: tuple[str, str] | None = None) -> None:
-        if keys is None:
-            self.client.get(f"{PREFIX}health")
-        elif any(self.client.get(key) != token for key in keys):
+        if any(value != token for value in self.client.mget(keys)):
             raise SourceControlError("源调用配额已失效", reason="QUOTA_LEASE_INVALID")
         if guard is not None and self.client.get(guard[0]) != guard[1]:
             raise SourceControlError("业务任务锁已失效", reason="ENTRY_LEASE_INVALID")
 
-    def request_turn(self, call: SourceCall, keys: tuple[str, str] | None, token: str,
+    def request_turn(self, call: SourceCall, keys: QuotaKeys, token: str,
                      guard: tuple[str, str] | None, deadline: float, *, sampling_token: str | None = None,
                      first_request: bool = True, cancelled: threading.Event | None = None) -> tuple[float, float]:
         interval = 0.2 if call.group == "sina" else 1
         rate_keys = [f"{PREFIX}rate:{call.group}",
                      f"{PREFIX}rate:ths:fund" if call.fund_profile else f"{PREFIX}rate:{call.group}"]
-        all_keys = [*(keys or (f"{PREFIX}no-slot", f"{PREFIX}no-slot")), *rate_keys, guard[0] if guard else f"{PREFIX}no-guard",
+        all_keys = [*keys, *rate_keys, guard[0] if guard else f"{PREFIX}no-guard",
                     call.interval_key or f"{PREFIX}no-interval",
                     f"{PREFIX}sample-time:{call.interval_key or call.function}",
                     *call.batch_interval_keys, *protected_keys(call.cooldown_keys, call.group, call.mode)]
@@ -226,7 +238,8 @@ class SourceControl:
                     raise TimeoutError("源调用预算已耗尽")
                 result = self.client.eval(RATE_SCRIPT, len(all_keys), *all_keys, token,
                                                  int(interval * 1000), 2000 if call.fund_profile else int(interval*1000),
-                                                 guard[1] if guard else "", call.interval_seconds if call.interval_key and call.mode == "auto" and first_request else 0, call.mode, len(call.batch_interval_keys), sampling_token or token)
+                                                 guard[1] if guard else "", call.interval_seconds if call.interval_key and call.mode == "auto" and first_request else 0,
+                                                 len(call.batch_interval_keys), sampling_token or token)
                 status, value = result[:2]
                 if status == -1:
                     raise SourceControlError("源配额或业务锁已失效", reason="REQUEST_LEASE_INVALID")
@@ -252,8 +265,8 @@ class SourceControl:
                 rate_wait += time.monotonic()-slept
         finally:
             if rate_wait or interval_wait:
-                LOGGER.info("HTTP等待耗时 function=%s symbol=%s sourcePid=%s rateWait=%.3f intervalWait=%.3f",
-                            call.function, _public_symbol(call), os.getpid(), rate_wait, interval_wait)
+                LOGGER.info("HTTP等待耗时 business=%s function=%s symbol=%s sourcePid=%s rateWait=%.3f intervalWait=%.3f",
+                            call.business, call.function, _public_symbol(call), os.getpid(), rate_wait, interval_wait)
 
     def cool(self, call: SourceCall, metadata: dict[str, Any]) -> None:
         keys = call.cooldown_keys if call.cooldown_policy in {"market", "etf"} else ()
@@ -272,7 +285,7 @@ def _client(url: str) -> redis.Redis:
 
 
 @contextmanager
-def controlled_http(control: SourceControl, call: SourceCall, keys: tuple[str, str] | None, token: str,
+def controlled_http(control: SourceControl, call: SourceCall, keys: QuotaKeys, token: str,
                     guard: tuple[str, str] | None, deadline: float, read_seconds: float,
                     started_event: Any = None) -> Iterator[None]:
     """Session.send 覆盖 get/post、雪球会话、重定向，每次物理 HTTP 都先取共享速率许可。"""
@@ -320,8 +333,8 @@ def controlled_http(control: SourceControl, call: SourceCall, keys: tuple[str, s
                 paging.measure(requests=1)
                 if call.quant_job_id is not None:
                     # 在实际发送入口计数，源进程被终止时也能统计已发起的请求。
-                    LOGGER.info("量化HTTP jobId=%s function=%s group=%s symbol=%s",
-                                call.quant_job_id, call.function, call.group, _public_symbol(call))
+                    LOGGER.info("量化HTTP jobId=%s function=%s group=%s symbol=%s business=%s",
+                                call.quant_job_id, call.function, call.group, _public_symbol(call), call.business)
                 try:
                     response = original(session, request, **options)
                 finally:
@@ -409,9 +422,17 @@ def controlled_http(control: SourceControl, call: SourceCall, keys: tuple[str, s
             requests.Session.send = original
 
 
-def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str] | None, token: str,
+def _source_worker(queue: Any, url: str, call: SourceCall, keys: QuotaKeys, token: str,
                    guard: tuple[str, str] | None, deadline: float, read_seconds: float, parent_pid: int,
                    started_event: Any) -> None:
+    # 常驻父进程可能仍持旧版配额，而 spawn 子进程已加载当前源码。
+    if len(keys or ()) != 3:
+        LOGGER.warning("源进程配额版本不一致 function=%s sourcePid=%s，请重启 Python 服务",
+                       call.function, os.getpid())
+        queue.put(("control", {"exception_type": "SourceControlError", "root_type": "SourceControlError",
+                               "http_status": None, "category": "CONTROL", "reason": SOURCE_PROTOCOL_MISMATCH,
+                               "source_pid": os.getpid()}))
+        return
     client = _client(url)
     control = SourceControl(client)
     stopped = threading.Event()
@@ -477,9 +498,9 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str]
     except (SourceControlError, redis.RedisError) as exc:
         metadata = error_metadata(exc)
         metadata.update(reason="REDIS_CONTROL_ERROR" if isinstance(exc, redis.RedisError) else (exc.control_reason or "SOURCE_CONTROL_INVALID"),
-                        source_pid=os.getpid())
-        LOGGER.warning("源控制失败 function=%s symbol=%s sourcePid=%s diagnostic=%s",
-                       call.function, _public_symbol(call), os.getpid(), metadata)
+                        source_pid=os.getpid(), category="CONTROL")
+        LOGGER.warning("源控制失败 business=%s function=%s symbol=%s sourcePid=%s diagnostic=%s",
+                       call.business, call.function, _public_symbol(call), os.getpid(), metadata)
         queue.put(("control", metadata))
     except Exception as exc:
         metadata = error_metadata(exc)
@@ -493,16 +514,16 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str]
         if type(exc).__name__ == "NetworkError" and metadata["category"] == "UNEXPECTED":
             metadata["category"] = "NETWORK"
         metadata["source_pid"] = os.getpid()
-        LOGGER.warning("源执行失败 function=%s symbol=%s sourcePid=%s diagnostic=%s",
-                       call.function, _public_symbol(call), os.getpid(), metadata)
+        LOGGER.warning("源执行失败 business=%s function=%s symbol=%s sourcePid=%s diagnostic=%s",
+                       call.business, call.function, _public_symbol(call), os.getpid(), metadata)
         try:
             if started_event.is_set() or metadata["category"] != "TIMEOUT":
                 control.cool(call, metadata)
         except redis.RedisError as control_error:
             control_metadata = error_metadata(control_error)
             control_metadata.update(reason="REDIS_COOLDOWN_ERROR", source_pid=os.getpid())
-            LOGGER.warning("源控制失败 function=%s symbol=%s sourcePid=%s diagnostic=%s",
-                           call.function, _public_symbol(call), os.getpid(), control_metadata)
+            LOGGER.warning("源控制失败 business=%s function=%s symbol=%s sourcePid=%s diagnostic=%s",
+                           call.business, call.function, _public_symbol(call), os.getpid(), control_metadata)
             queue.put(("control", control_metadata))
         else:
             queue.put(("error", metadata))
@@ -515,26 +536,32 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str]
 class SourceExecutor:
     """父进程等待/续租/回收独立 spawn 源进程，不写任何业务快照。"""
     def __init__(self, redis_url: str, read_seconds: float = 15, *, client: Any = None,
-                 context: Any = None, lane: str | None = "reference", mode: str = "auto", worker: Callable[..., None] = _source_worker) -> None:
+                 context: Any = None, lane: str | None = "reference", mode: str = "auto",
+                 business: str = "market", worker: Callable[..., None] = _source_worker) -> None:
         if mode not in {"auto", "manual"}:
             raise ValueError("采集模式必须为 auto 或 manual")
+        if business not in BUSINESS_LIMITS:
+            raise ValueError("未知采集业务")
         self.redis_url, self.read_seconds = redis_url, read_seconds
-        self.lane, self.mode = lane, mode
+        self.lane, self.mode, self.business = lane, mode, business
         self.control = SourceControl(client if client is not None else _client(redis_url))
         self.context = context or mp.get_context("spawn")
         self.worker = worker
         self.cancelled = threading.Event()
         self.parent_cancel: threading.Event | None = None
+        self._ancestor_cancellations: tuple[threading.Event, ...] = ()
         self.guard: tuple[str, str] | None = None
         self.deadline: float | None = None
         self.source_pid: int | None = None
 
     @classmethod
-    def configured(cls, read_seconds: float | None = None, *, lane: str = "reference", mode: str = "auto") -> "SourceExecutor":
+    def configured(cls, read_seconds: float | None = None, *, lane: str = "reference", mode: str = "auto",
+                   business: str = "market") -> "SourceExecutor":
         from app.core.config import get_settings
         settings = get_settings()
         return cls(settings.redis_url.get_secret_value(),
-                   settings.source_timeout_seconds if read_seconds is None else read_seconds, lane=lane, mode=mode)
+                   settings.source_timeout_seconds if read_seconds is None else read_seconds,
+                   lane=lane, mode=mode, business=business)
 
     @contextmanager
     def batch(self, guard: tuple[str, str] | None = None,
@@ -585,9 +612,13 @@ class SourceExecutor:
     def fork(self) -> "SourceExecutor":
         """在途调用独立取消状态，仅读取父批次的锁和截止时间。"""
         executor = SourceExecutor(self.redis_url, self.read_seconds, client=self.control.client,
-                                  context=self.context, lane=self.lane, mode=self.mode, worker=self.worker)
+                                  context=self.context, lane=self.lane, mode=self.mode,
+                                  business=self.business, worker=self.worker)
         executor.guard, executor.deadline = self.guard, self.deadline
         executor.parent_cancel = self.cancelled
+        executor._ancestor_cancellations = self._ancestor_cancellations
+        if self.parent_cancel is not None:
+            executor._ancestor_cancellations += (self.parent_cancel,)
         return executor
 
     def stop(self) -> None:
@@ -595,7 +626,8 @@ class SourceExecutor:
 
     def _check(self) -> None:
         check_entry()
-        if self.cancelled.is_set() or (self.parent_cancel is not None and self.parent_cancel.is_set()):
+        if (self.cancelled.is_set() or (self.parent_cancel is not None and self.parent_cancel.is_set())
+                or any(event.is_set() for event in self._ancestor_cancellations)):
             raise SourceControlError("源批次已取消")
         if self.guard and self.control.client.get(self.guard[0]) != self.guard[1]:
             raise SourceControlError("业务任务锁已失效")
@@ -610,9 +642,7 @@ class SourceExecutor:
             return self._call_locked(call)
 
     def _call_locked(self, call: SourceCall) -> Any:
-        job_id = quant_job_id.get()
-        if job_id is not None:
-            call = replace(call, quant_job_id=job_id)
+        call = replace(call, business=self.business, quant_job_id=quant_job_id.get() or call.quant_job_id)
         if call.mode != self.mode:
             raise ValueError("Provider 与源执行器采集模式不一致")
         if call.group not in GROUPS:
@@ -632,6 +662,7 @@ class SourceExecutor:
         outcome = "失败"
         quota_started = time.monotonic()
         quota_seconds = None
+        failure_kind = None
         requested = self.context.Event()
         self.source_pid = None
         try:
@@ -639,20 +670,20 @@ class SourceExecutor:
             while keys is None:
                 self._check()
                 if time.monotonic() >= request_deadline:
+                    failure_kind = "QUOTA_WAIT_TIMEOUT"
                     raise SourceNotStartedError("等待源配额超过预算，尚未发起请求")
                 for key in protected_keys(call.cooldown_keys, call.group, call.mode):
                     if self.control.client.exists(key):
                         raise SourceCoolingError(self.control.client.ttl(key))
-                if self.mode == "manual":
-                    break
-                keys = self.control.acquire(call.group, token)
+                keys = self.control.acquire(call.group, token, business=call.business)
                 if keys is None:
                     if not quota_wait_logged:
-                        LOGGER.info("配额等待 function=%s group=%s", call.function, call.group)
+                        LOGGER.info("配额等待 business=%s function=%s group=%s", call.business, call.function, call.group)
                         quota_wait_logged = True
                     time.sleep(min(0.1, max(0, request_deadline-time.monotonic())))
             quota_seconds = time.monotonic()-quota_started
-            LOGGER.info("源配额等待耗时 function=%s seconds=%.3f", call.function, quota_seconds)
+            LOGGER.info("源配额等待耗时 business=%s function=%s seconds=%.3f",
+                        call.business, call.function, quota_seconds)
             queue = self.context.Queue()
             process = self.context.Process(target=self.worker, args=(queue, self.redis_url, call, keys, token,
                 guard, request_deadline, self.read_seconds, os.getpid(), requested), daemon=True)
@@ -667,7 +698,7 @@ class SourceExecutor:
                     if not requested.is_set():
                         raise SourceNotStartedError("源预算结束，尚未发起请求")
                     raise TimeoutError("源调用超过预算")
-                if keys is not None and now - renewed >= RENEW_SECONDS:
+                if now - renewed >= RENEW_SECONDS:
                     self.control.renew(keys, token)
                     renewed = now
                 try:
@@ -683,8 +714,10 @@ class SourceExecutor:
                             if not requested.is_set():
                                 raise SourceNotStartedError("源预算结束，尚未发起请求")
                             raise TimeoutError("源调用超过预算")
-                        if process.exitcode in {73,74,77}:
-                            raise SourceControlError("源控制失效 exitcode="+str(process.exitcode))
+                        watchdog_reason = {73: "REDIS_CONTROL_ERROR", 74: "SOURCE_CONTROL_INVALID",
+                                           77: "SOURCE_PARENT_EXIT"}.get(process.exitcode)
+                        if watchdog_reason is not None:
+                            raise SourceControlError(f"源控制失效 exitcode={process.exitcode}", reason=watchdog_reason)
                         raise SourceResourceError(exitcode=process.exitcode)
             self._check()
             self.control.check(keys, token, guard)
@@ -711,10 +744,20 @@ class SourceExecutor:
                 outcome = "超时"
             else:
                 outcome = "失败"
-            log("源%s function=%s symbol=%s sourcePid=%s reason=%s elapsed=%.2f exitcode=%s diagnostic=%s",
-                outcome, call.function, _public_symbol(call), self.source_pid,
-                getattr(exc,"reason",None) or type(exc).__name__, time.monotonic()-started,
-                process.exitcode if process else None, error_metadata(exc))
+            diagnostic = error_metadata(exc)
+            if failure_kind is None:
+                if isinstance(exc, (SourceControlError, redis.RedisError)):
+                    failure_kind = "CONTROL"
+                elif isinstance(exc, SourceCoolingError):
+                    failure_kind = "COOLDOWN"
+                elif isinstance(exc, SourceThrottledError):
+                    failure_kind = "THROTTLED"
+                else:
+                    failure_kind = diagnostic["category"]
+            log("源%s business=%s function=%s symbol=%s sourcePid=%s category=%s reason=%s elapsed=%.2f exitcode=%s diagnostic=%s",
+                outcome, call.business, call.function, _public_symbol(call), self.source_pid,
+                failure_kind, getattr(exc, "reason", None) or getattr(exc, "control_reason", None) or type(exc).__name__,
+                time.monotonic()-started, process.exitcode if process else None, diagnostic)
             if process is not None:
                 self._reap(process, deadline, outcome=outcome, function=call.function, symbol=_public_symbol(call))
                 exitcode = process.exitcode
@@ -727,16 +770,20 @@ class SourceExecutor:
                            function=call.function, symbol=_public_symbol(call))
                 exitcode = process.exitcode
                 process.close()
-            if queue is not None:
-                queue.close()
-            if call.function == "stock_fund_flow_individual_ths" and call.parameters.get("symbol") == "即时" and self.mode == "auto":
-                self.control.release_extra(call.group, token)
-            if keys is not None:
-                self.control.release(keys, token)
+            try:
+                if queue is not None:
+                    queue.close()
+                if (self.source_pid is not None and call.function == "stock_fund_flow_individual_ths"
+                        and call.parameters.get("symbol") == "即时"):
+                    self.control.release_extra(call.group, token, business=call.business)
+            finally:
+                if keys is not None:
+                    self.control.release(keys, token)
             if quota_seconds is None:
-                LOGGER.info("源配额等待耗时 function=%s seconds=%.3f", call.function, time.monotonic()-quota_started)
-            LOGGER.info("源 %s 总耗时 %.2f 秒 exitcode=%s symbol=%s sourcePid=%s",
-                        call.function, time.monotonic()-started, exitcode, _public_symbol(call), self.source_pid)
+                LOGGER.info("源配额等待耗时 business=%s function=%s seconds=%.3f",
+                            call.business, call.function, time.monotonic()-quota_started)
+            LOGGER.info("源 %s 总耗时 %.2f 秒 business=%s exitcode=%s symbol=%s sourcePid=%s",
+                        call.function, time.monotonic()-started, call.business, exitcode, _public_symbol(call), self.source_pid)
 
     @staticmethod
     def _reap(process: Any, deadline: float, *, successful: bool = False, outcome: str = "取消",

@@ -142,7 +142,7 @@ class ExchangeQuantUniverseProvider:
     """复用交易所股票清单 API 与现有来源进程和配额。"""
 
     def __init__(self, timeout_seconds: int, *, executor: Any = None) -> None:
-        self.executor = executor or SourceExecutor.configured(timeout_seconds, lane="reference")
+        self.executor = executor or SourceExecutor.configured(timeout_seconds, lane="reference", business="quant")
 
     def _fetch(self, function: str, market: str, params: dict):
         group = "sse" if market == "SH" else "szse"

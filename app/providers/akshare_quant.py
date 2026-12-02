@@ -6,6 +6,7 @@ from typing import Any
 
 import requests
 
+from app.calendar.service import AkShareCalendarSource, CALENDAR_FUNCTION
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.runtime.source_execution import SourceCall, SourceExecutor
 
@@ -59,9 +60,11 @@ def tencent_quant_stock_day(symbol: str, dates: list[str]) -> list[dict]:
 class AkShareQuantProvider:
     """主板股票与指数日线以及指定股票的分钟及成交明细。"""
 
-    def __init__(self, timeout_seconds: int, *, executor: Any = None) -> None:
+    def __init__(self, timeout_seconds: int, *, executor: Any = None,
+                 calendar_source: AkShareCalendarSource | None = None) -> None:
         self.timeout_seconds = timeout_seconds
-        self.executor = executor or SourceExecutor.configured(timeout_seconds, lane="reference")
+        self.executor = executor or SourceExecutor.configured(timeout_seconds, lane="reference", business="quant")
+        self.calendar_source = calendar_source
 
     def _call(self, function: str, params: dict, domains: tuple[str, ...], *, budget: int | None = None):
         frame = self.executor.call(SourceCall(
@@ -115,5 +118,6 @@ class AkShareQuantProvider:
         return function, rows
 
     def calendar(self) -> tuple[str, Any]:
-        """读取新浪完整交易日日历，研究窗口由调用方裁剪。"""
-        return self._call("calendar_trade_date_hist_sina", {}, HISTORY_DOMAINS)
+        """请市场日历组件读取完整交易日，研究窗口仍由调用方裁剪。"""
+        source = self.calendar_source or AkShareCalendarSource(self.timeout_seconds)
+        return CALENDAR_FUNCTION, [{"trade_date": day} for day in source.dates()]

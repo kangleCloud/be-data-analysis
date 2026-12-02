@@ -39,7 +39,7 @@ class FundamentalWorker:
         executor = getattr(self.provider, "executor", None)
         if executor is not None:
             executor.stop()
-        if self._thread:
+        if self._thread and self._thread.ident is not None:
             self._thread.join(timeout=3)
 
     def _run(self) -> None:

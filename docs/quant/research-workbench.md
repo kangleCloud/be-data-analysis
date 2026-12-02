@@ -105,7 +105,7 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 
 单股基本面补采全天排队，优先让出资源给已有量化任务。新申请在库内使用单股基本面专用排队和运行状态，旧版通用 worker 不会领取，接口仍显示 `QUEUED` 或 `RUNNING`。请求取四个已结束报告期的指标，以及从最早一期期末到任务执行日的巨潮公告。两路独立保存，单路失败时返回完成且数据受限，两路均失败时返回失败。公告仍按归档可见时点生效，单股查询不推进全市场日覆盖。完成摘要中的报告期数包括本次新写或复用的有效期间，公告数为本次通过校验的条数。
 
-实时核验直接返回两路当前来源快照，共用 12 秒总预算、现有源配额与冷却。所有账号和实例共用 Redis 限流，全站滚动 60 秒最多通过 100 次，同一股票每 5 秒最多通过一次。拒绝时返回 429 和 Retry-After 秒值，已通过限流的请求即使来源失败也计一次。单路成功仍可查看，双路或 Redis 不可用时返回 503。不写任务或归档。巨潮已返回且日期为今天或之前的日期级公告可立即查看，保留日期精度，精确未来时间不展示。
+实时核验直接返回两路当前来源快照，共用 12 秒总预算、现有源配额与冷却。管理端按登录用户和证券执行 5 秒防重复提交。单路成功仍可查看，双路或 Redis 不可用时内部接口返回 503。不写任务或归档。巨潮已返回且日期为今天或之前的日期级公告可立即查看，保留日期精度，精确未来时间不展示。
 
 ## 内部异步契约
 
@@ -113,8 +113,8 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 
 - `POST /internal/quant/v2/jobs` 接收 `{requestId, ownerId, kind, parameters}`。同账户同小写 UUID 与同请求返回同一任务，不同请求返回 409。成功接收返回 202。
 - `GET /internal/quant/v2/jobs` 接收 `ownerId,pageNum,pageSize,kind?,status?`。详情为 `GET /internal/quant/v2/jobs/{jobId}`。任务状态为 `QUEUED`、`RUNNING`、`SUCCEEDED`、`FAILED`，数据质量独立于任务完成状态。研究任务在提交、列表和详情中返回原申请的 `researchDate`，已完成的重放任务按归档结果返回研究日。未知或非本人任务返回 404。
-- `GET /internal/quant/v2/jobs/{jobId}/rows` 支持 `ownerId,pageNum,pageSize,section?`，候选区段可传 `strategy`，因子区段可传 `symbol`，返回 `{list,total}`。分区为 `coverage`、`marketData`、`candidates`、`factors`、`orders`、`trades`、`equity` 和 `evidence`。日线明细按任务归档的修订读取原始 OHLC、价格来源及可见时间，存在跨源成交额时附 `amountSource`，存在相应因子时附 `qfq` 和 `hfq` 价格对象。
-- `GET /internal/quant/v2/jobs/{jobId}/fundamentals` 接收 `ownerId,symbol`。仅接受可见的已完成研究中归档的股票，返回 `symbol,signalAt,report,announcementStatus,announcements,risks`。财报无可见证据时为 `null`，公告与风险列表可为空。
+- `GET /internal/quant/v2/jobs/{jobId}/rows` 支持 `ownerId,pageNum,pageSize,section?`。候选区段可组合 `strategy` 和 `keyword`，纯数字匹配证券代码前缀，其他关键词匹配页面显示的简称，最多 100 字，去除首尾空白后为空则忽略。结果按原归档顺序分页，返回筛选后的 `{list,total}`。因子区段可传 `symbol`。分区为 `coverage`、`marketData`、`candidates`、`factors`、`orders`、`trades`、`equity` 和 `evidence`。日线明细按任务归档的修订读取原始 OHLC、价格来源及可见时间，存在跨源成交额时附 `amountSource`，存在相应因子时附 `qfq` 和 `hfq` 价格对象。
+- `GET /internal/quant/v2/jobs/{jobId}/fundamentals` 接收 `ownerId,symbol`。仅接受可见的已完成研究中归档的股票，返回 `symbol,signalAt,report,announcementStatus,announcements,risks`。信号时点没有可见财报时，`report` 为 `null`，同时可返回独立展示的当前最近归档财报 `latestReport`。公告与风险仍按原信号时点读取。
 - `GET /internal/quant/v2/jobs/fundamentals/preview` 接收 `ownerId,symbol`，返回 `symbol,checkedAt,report,announcementStatus,announcements,risks,sourceStatus`。两路来源字段为 `financials` 和 `announcements`，各自标记 `AVAILABLE` 或 `UNAVAILABLE`。
 - `GET /internal/quant/v2/jobs/backtest-options` 接收 `ownerId,assetType,group,startDate,endDate,keyword?,pageNum,pageSize`，返回 `{list,total}`。范围固定为 `assetType=STOCK&group=MAIN`，按历史开盘可见状态筛选证券。每项的 `startDate`、`endDate` 是目录内观测到的覆盖边界，回测仍会逐日校验。
 - `GET /internal/quant/v2/jobs/coverage-audit` 接收 `ownerId,tradeDate,assetType?,group?,status?,pageNum,pageSize`，返回 `{list,total,tradeDate,scopeStatus}`。可选范围参数为 `assetType=STOCK` 和 `group=MAIN`。状态为 `COVERED`、`EXEMPT`、`GAP`、`UNVERIFIED` 或 `RISK`。证券池中的指数基准作为独立行返回。范围状态区分可对账、非交易日、缺日历和缺证券池。
