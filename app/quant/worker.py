@@ -7,6 +7,8 @@ import threading
 from time import monotonic
 from uuid import NAMESPACE_URL, uuid5
 
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
+
 from app.calendar.service import CalendarService
 from app.quant.history import SHANGHAI
 from app.quant.insights import DeepSeekInsights, InsightError, saved_evidence
@@ -14,15 +16,24 @@ from app.quant.pool import Instrument
 from app.quant.requests import parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
 from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
-from app.runtime.source_execution import CLEANUP_SECONDS, quant_job_id
+from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, quant_job_id
 
 LOGGER = logging.getLogger(__name__)
 SYSTEM = "SYSTEM"
+QUEUE_POLL_SECONDS = 2
 
 
 def system_id(operation: str, date: str) -> str:
     """同一交易日的系统任务用稳定申请 ID。"""
     return str(uuid5(NAMESPACE_URL, f"quant:sina:{operation}:{date}"))
+
+
+def _redis_control_connection_failure(exc: Exception) -> bool:
+    if isinstance(exc, SourceControlError):
+        return (exc.control_reason == "REDIS_CONTROL_ERROR"
+                and getattr(exc, "exception_type", None) in ("ConnectionError", "TimeoutError"))
+    # Redis 的认证错误也继承 ConnectionError，只有传输错误才重试。
+    return type(exc) in (RedisConnectionError, RedisTimeoutError)
 
 
 class QuantWorker:
@@ -84,7 +95,7 @@ class QuantWorker:
                     continue
             except Exception as exc:
                 LOGGER.warning("量化后台任务不可用 type=%s", type(exc).__name__)
-            self.stopped.wait(2)
+            self.stopped.wait(QUEUE_POLL_SECONDS)
 
     def execute(self, job: dict) -> None:
         """在独立续租周期内执行并以当前租约作提交保护。"""
@@ -118,7 +129,9 @@ class QuantWorker:
             except Exception as exc:
                 LOGGER.warning("量化任务失败 jobId=%s type=%s", job["job_id"], type(exc).__name__)
                 if not self.stopped.is_set():
-                    self.store.finish(job, None, None, {}, error="量化数据或计算服务暂不可用")
+                    error = ("量化采集的 Redis 源控制暂不可用" if job["kind"] == "COLLECT"
+                             and _redis_control_connection_failure(exc) else "量化数据或计算服务暂不可用")
+                    self.store.finish(job, None, None, {}, error=error)
             else:
                 if not self.stopped.is_set():
                     self.store.finish(job, quality, result, rows, followup=followup)
@@ -131,11 +144,28 @@ class QuantWorker:
             LOGGER.info("量化任务执行结束 jobId=%s kind=%s historyBackfill=%s seconds=%.2f", job["job_id"],
                         job.get("kind"), job.get("parameters", {}).get("historyBackfill"), monotonic() - started)
 
+    def _collect(self, job):
+        try:
+            return self.research.collect(job)
+        except (SourceControlError, RedisConnectionError, RedisTimeoutError) as exc:
+            if not _redis_control_connection_failure(exc) or self.stopped.is_set():
+                raise
+            LOGGER.warning("量化采集 Redis 连接暂不可用，保留已保存进度并重试一次 jobId=%s type=%s",
+                           job["job_id"], getattr(exc, "exception_type", type(exc).__name__))
+            if self.stopped.wait(QUEUE_POLL_SECONDS):
+                raise
+            if not self.store.renew(job):
+                raise LeaseLostError("量化任务租约已失效") from exc
+            if self.stopped.is_set():
+                raise
+        # 在前一轮源进程完成回收后，复用原任务断点并重新申请源配额。
+        return self.research.collect(job)
+
     def _perform(self, job):
         parameters, kind = job["parameters"], job["kind"]
         followup = None
         if kind == "COLLECT":
-            quality, result, rows = self.research.collect(job)
+            quality, result, rows = self._collect(job)
             revision = result.get("universeRevisionId")
             if job["owner_id"] == SYSTEM and "historyBackfill" not in parameters and revision is not None:
                 day = result["asOf"]

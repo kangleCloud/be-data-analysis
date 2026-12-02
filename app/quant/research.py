@@ -421,12 +421,16 @@ class QuantResearch:
             listings = self._archived_listings(kind, instruments, snapshot) if selected else (
                 snapshot.listing_dates if snapshot else {})
             if not job.get("run_input"):
-                self.store.freeze_run_input(job, {
+                frozen = {
                     "universeDate": scope_day, "universeRevisionId": revision.revision_id if revision else None,
-                    "calendarDates": dates, "calendarComplete": complete, "calendarRefs": refs,
+                    "calendarDates": list(dates) if dates is not None else None,
+                    "calendarComplete": complete, "calendarRefs": list(refs),
                     "instruments": [asdict(item) for item in instruments],
                     "listingDates": [[*key, value] for key, value in sorted(listings.items())],
-                })
+                }
+                self.store.freeze_run_input(job, frozen)
+                # 同一领取者重试时保留首次范围，避免已保存的标的下标错位。
+                job["run_input"] = frozen
         if revision:
             refs.append(revision.revision_id)
         scope = {"assetType": kind}
