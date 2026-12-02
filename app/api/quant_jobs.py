@@ -135,13 +135,9 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
         if symbol is not None and (section != "factors" or not re.fullmatch(r"[0-9]{6}", symbol)):
             raise HTTPException(422, "证券代码筛选仅支持因子结果")
         if section == "marketData":
-            page = db(store.market_rows, owner, job, pageNum, pageSize)
-        elif strategy is not None or symbol is not None:
-            page = db(store.rows, owner, job, section, pageNum, pageSize, strategy, symbol)
-        else:
-            page = db(store.rows, owner, job, section, pageNum, pageSize)
-        if section in ("coverage", "candidates", "factors", "marketData", "orders", "trades"):
-            return db(archive.attach_task_security_names, owner, result, page)
-        return page
+            return db(store.market_rows, owner, job, pageNum, pageSize)
+        if strategy is not None or symbol is not None:
+            return db(store.rows, owner, job, section, pageNum, pageSize, strategy, symbol)
+        return db(store.rows, owner, job, section, pageNum, pageSize)
 
     return router

@@ -19,6 +19,10 @@ from app.quant.history import (
     PRICE_FIELDS, SHANGHAI, SINA_SOURCE, TENCENT_SOURCE, StockDay,
     adjusted_rows, amount_conflict, fallback_eligibility, merge_stock_day,
 )
+from app.quant.security_names import (
+    ARCHIVED, CURRENT, NAME_BATCH_SIZE, NAMED_SECTIONS, SecurityKey,
+    security_key, security_name, snapshot_security_names,
+)
 
 LOGGER = logging.getLogger(__name__)
 MYSQL_DEADLOCK = 1213
@@ -198,10 +202,175 @@ class MySQLStore:
             cursor.execute(f"""SELECT COUNT(*) AS total FROM quant_analysis_row AS r
                 JOIN quant_analysis_job AS j ON j.job_id=r.job_id WHERE {condition}""", args)
             total = cursor.fetchone()["total"]
-            cursor.execute(f"""SELECT r.body FROM quant_analysis_row AS r
+            cursor.execute(f"""SELECT r.body, r.security_name FROM quant_analysis_row AS r
                 JOIN quant_analysis_job AS j ON j.job_id=r.job_id WHERE {condition}
                 ORDER BY r.row_index LIMIT %s OFFSET %s""", (*args, size, (page - 1) * size))
-            return {"list": [json.loads(row["body"]) for row in cursor.fetchall()], "total": total}
+            return {"list": [self._named_body(row) for row in cursor.fetchall()], "total": total}
+
+    @staticmethod
+    def _named_body(row: dict) -> dict:
+        body = json.loads(row["body"])
+        if row["security_name"] is not None:
+            body["securityName"] = row["security_name"]
+        return body
+
+    @staticmethod
+    def _current_security_names(cursor: Any, keys: set[SecurityKey],
+                                preview: tuple[datetime, dict[SecurityKey, str]] | None = None
+                                ) -> dict[SecurityKey, str]:
+        names = {}
+        ordered = sorted(keys)
+        for offset in range(0, len(ordered), NAME_BATCH_SIZE):
+            batch = ordered[offset:offset + NAME_BATCH_SIZE]
+            placeholders = ",".join(["(%s,%s)"] * len(batch))
+            cursor.execute(f"""SELECT asset_type,symbol,security_name,observed_time FROM quant_security_name
+                WHERE (asset_type,symbol) IN ({placeholders})""", tuple(value for key in batch for value in key))
+            observed = {(row["asset_type"], row["symbol"]): row for row in cursor.fetchall()}
+            names.update({key: row["security_name"] for key, row in observed.items()})
+            if preview is not None:
+                observed_at, incoming = preview
+                names.update({key: incoming[key] for key in batch if key in incoming
+                              and (key not in observed or observed_at > observed[key]["observed_time"])})
+        return names
+
+    @staticmethod
+    def _save_current_security_names(cursor: Any, names: dict[SecurityKey, str], observed_at: datetime) -> None:
+        ordered = sorted(names.items())
+        for offset in range(0, len(ordered), NAME_BATCH_SIZE):
+            cursor.executemany("""INSERT INTO quant_security_name (asset_type,symbol,security_name,observed_time)
+                VALUES (%s,%s,%s,%s) ON DUPLICATE KEY UPDATE
+                security_name=IF(VALUES(observed_time)>observed_time,VALUES(security_name),security_name),
+                observed_time=GREATEST(observed_time,VALUES(observed_time))""",
+                [(kind, symbol, name, observed_at) for (kind, symbol), name in ordered[offset:offset + NAME_BATCH_SIZE]])
+
+    def import_current_security_names(self, names: dict[SecurityKey, str], observed_at: datetime) -> None:
+        """批量导入经过核对的现行字典，保留同一代码更新的观察记录。"""
+        self._write_with_deadlock_retry(
+            lambda cursor: self._save_current_security_names(cursor, names, utc(observed_at)), job=None, symbol="")
+
+    def _task_security_context(self, cursor: Any, job_kind: str, summary: dict, parameters: dict,
+                               frozen: dict, observed_at: datetime) -> tuple[str | None, dict[SecurityKey, str]]:
+        kind = summary.get("assetType") or parameters.get("assetType") or frozen.get("parameters", {}).get("assetType")
+        if kind is None and job_kind in ("RESEARCH", "BACKTEST"):
+            kind = "STOCK"
+        revision_id = summary.get("universeRevisionId") or frozen.get("universeRevisionId")
+        revision = None
+        if revision_id is not None:
+            cursor.execute("""SELECT payload.body FROM quant_data_revision AS item
+                JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
+                WHERE item.id=%s AND item.series='UNIVERSE'""", (revision_id,))
+            revision = cursor.fetchone()
+        elif kind == "STOCK" and job_kind in ("RESEARCH", "COLLECT"):
+            day = summary.get("asOf") if job_kind == "RESEARCH" else None
+            if day is None and summary.get("requestedStartDate") == summary.get("requestedEndDate"):
+                day = summary.get("requestedEndDate")
+            if day:
+                # 未固定证券池的旧任务只读取任务截止前可见的同日名称。
+                cutoff = datetime.fromisoformat(summary["signalAt"]) if summary.get("signalAt") else observed_at
+                day_end = datetime.combine(date.fromisoformat(day), datetime.max.time(), SHANGHAI)
+                group = summary.get("group") or parameters.get("group") or "MAIN"
+                revision = self._universe_on_day_row(cursor, kind, universe_key(group), day, min(day_end, cutoff))
+        return kind, snapshot_security_names(json.loads(revision["body"])) if revision else {}
+
+    def _stored_security_context(self, cursor: Any, task: dict) -> tuple[str | None, dict[SecurityKey, str]]:
+        return self._task_security_context(cursor, task["kind"], json.loads(task["result"] or "{}"),
+                                           json.loads(task["parameters"]), json.loads(task["run_input"] or "{}"),
+                                           task["update_time"].replace(tzinfo=timezone.utc))
+
+    def _resolve_security_names(self, cursor: Any, rows: list[dict], archive: dict[SecurityKey, str],
+                                kind: str | None, preview: tuple[datetime, dict[SecurityKey, str]] | None = None
+                                ) -> list[tuple[str | None, str | None]]:
+        keys = [security_key(row.get("assetType") or kind, row.get("symbol")) for row in rows]
+        archived_names = [security_name(row.get("securityName")) or archive.get(key) for row, key in zip(rows, keys)]
+        missing = {key for key, name in zip(keys, archived_names) if not name and key is not None}
+        current_names = self._current_security_names(cursor, missing, preview) if missing else {}
+        names = []
+        for key, name in zip(keys, archived_names):
+            if name is not None:
+                names.append((name, ARCHIVED))
+            elif key in current_names:
+                names.append((current_names[key], CURRENT))
+            else:
+                names.append((None, None))
+        return names
+
+    def _name_market_rows(self, cursor: Any, rows: list[dict], archive: dict[SecurityKey, str], kind: str | None) -> None:
+        for row, (name, _) in zip(rows, self._resolve_security_names(cursor, rows, archive, kind)):
+            if name is not None:
+                row["securityName"] = name
+
+    def name_market_rows(self, rows: list[dict], archive: dict[SecurityKey, str], kind: str) -> None:
+        """为动态对账的当前页填入归档或现行简称。"""
+        if rows:
+            with self.cursor() as cursor:
+                self._name_market_rows(cursor, rows, archive, kind)
+
+    def _finish_security_names(self, cursor: Any, job: dict, result: dict,
+                               rows: list[tuple[str, int, dict]]) -> dict[tuple[str, int], tuple[str | None, str | None]]:
+        frozen = job.get("run_input") or {}
+        if not frozen and job["kind"] == "BACKTEST" and not result.get("universeRevisionId"):
+            # 本次领取之后固定的回测输入尚未写回工作线程内的任务对象。
+            cursor.execute("SELECT run_input FROM quant_analysis_job WHERE job_id=%s", (job["job_id"],))
+            frozen = json.loads(cursor.fetchone()["run_input"] or "{}")
+        kind, archive = self._task_security_context(cursor, job["kind"], result, job["parameters"], frozen,
+                                                    job["started_time"])
+        names = self._resolve_security_names(cursor, [row for _, _, row in rows], archive, kind)
+        return {(section, index): name for (section, index, _), name in zip(rows, names)}
+
+    def backfill_security_names(self, *, dry_run: bool = False, after_job: str | None = None,
+                                preview: tuple[datetime, dict[SecurityKey, str]] | None = None,
+                                on_progress: Callable[[str, dict], None] | None = None) -> dict:
+        """逐任务和分区回填简称，每批结果独立提交。"""
+        counts = {"scanned": 0, "archived": 0, "current": 0, "unmatched": 0, "unchanged": 0}
+        last_job = after_job or ""
+        while True:
+            with self.cursor() as cursor:
+                cursor.execute("""SELECT job_id,kind,result,parameters,run_input,update_time FROM quant_analysis_job
+                    WHERE job_id>%s AND status='SUCCEEDED' AND kind IN ('COLLECT','RESEARCH','BACKTEST')
+                    ORDER BY job_id LIMIT 100""", (last_job,))
+                tasks = cursor.fetchall()
+            if not tasks:
+                return counts
+            for task in tasks:
+                self._backfill_task_security_names(task, counts, dry_run=dry_run, preview=preview)
+                last_job = task["job_id"]
+                if on_progress is not None:
+                    on_progress(last_job, counts)
+
+    def _backfill_task_security_names(self, task: dict, counts: dict, *, dry_run: bool,
+                                      preview: tuple[datetime, dict[SecurityKey, str]] | None) -> None:
+        with self.cursor() as cursor:
+            kind, archive = self._stored_security_context(cursor, task)
+        section, index = "", 0
+        placeholders = ",".join(["%s"] * len(NAMED_SECTIONS))
+        while True:
+            with self.cursor() as cursor:
+                cursor.execute(f"""SELECT section,row_index,body,security_name FROM quant_analysis_row
+                    WHERE job_id=%s AND section IN ({placeholders}) AND (section,row_index)>(%s,%s)
+                    AND (security_name IS NULL OR security_name_source='CURRENT')
+                    AND JSON_TYPE(JSON_EXTRACT(body,'$.symbol'))='STRING'
+                    ORDER BY section,row_index LIMIT %s""",
+                    (task["job_id"], *NAMED_SECTIONS, section, index, NAME_BATCH_SIZE))
+                records = cursor.fetchall()
+                if not records:
+                    return
+                names = self._resolve_security_names(cursor, [json.loads(row["body"]) for row in records],
+                                                    archive, kind, preview)
+                changes = []
+                for row, (name, source) in zip(records, names):
+                    counts["scanned"] += 1
+                    if row["security_name"] is not None and source != ARCHIVED:
+                        counts["unchanged"] += 1
+                    elif name is None:
+                        counts["unmatched"] += 1
+                    else:
+                        counts[source.lower()] += 1
+                        changes.append((name, source, task["job_id"], row["section"], row["row_index"], source))
+                if changes and not dry_run:
+                    cursor.executemany("""UPDATE quant_analysis_row SET security_name=%s,security_name_source=%s
+                        WHERE job_id=%s AND section=%s AND row_index=%s
+                          AND (security_name IS NULL OR (security_name_source='CURRENT' AND %s='ARCHIVED'))""", changes)
+                section, index = records[-1]["section"], records[-1]["row_index"]
 
     def backtest_options(self, kind: str, group: str, start: str, end: str,
                          keyword: str, page: int, size: int) -> dict:
@@ -312,6 +481,13 @@ class MySQLStore:
                                         entry[basis] = {field: adjusted[0][field] for field in PRICE_FIELDS}
                             records.append(entry)
                 total += count
+            if records:
+                cursor.execute("""SELECT kind, parameters, run_input, result, update_time FROM quant_analysis_job
+                    WHERE job_id=%s AND owner_id IN (%s,'SYSTEM')""", (job_id, owner))
+                task = cursor.fetchone()
+                if task is not None:
+                    kind, archive = self._stored_security_context(cursor, task)
+                    self._name_market_rows(cursor, records, archive, kind)
             return {"list": records, "total": total}
 
     def minute_archive(self, symbol: str, day: str, period: int, page: int, size: int) -> dict:
@@ -398,11 +574,15 @@ class MySQLStore:
         with self.cursor() as cursor:
             self._lock_owner(cursor, job)
             cursor.execute("DELETE FROM quant_analysis_row WHERE job_id=%s AND section='progress'", (job["job_id"],))
-            records = [(job["job_id"], section, index, canonical(row))
+            named = [(section, index, row) for section in NAMED_SECTIONS
+                     for index, row in enumerate(rows.get(section, ())) if row.get("symbol")]
+            names = self._finish_security_names(cursor, job, result or {}, named) if named else {}
+            records = [(job["job_id"], section, index, canonical(row), *names.get((section, index), (None, None)))
                        for section, values in rows.items() for index, row in enumerate(values)]
             if records:
-                cursor.executemany("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
-                    VALUES (%s,%s,%s,%s)""", records)
+                cursor.executemany("""INSERT INTO quant_analysis_row
+                    (job_id,section,row_index,body,security_name,security_name_source)
+                    VALUES (%s,%s,%s,%s,%s,%s)""", records)
             cursor.execute("""UPDATE quant_analysis_job SET status=%s,quality=%s,result=%s,error=%s,
                 worker_token=NULL,lease_until=NULL,finished_time=UTC_TIMESTAMP(6),update_time=UTC_TIMESTAMP(6)
                 WHERE job_id=%s""",
@@ -459,7 +639,12 @@ class MySQLStore:
             return []
 
         def write(cursor):
-            return self._save_series(cursor, series, kind, symbol, values, source, function, captured, available)
+            revisions = self._save_series(cursor, series, kind, symbol, values, source, function, captured, available)
+            # 通过历史导入的证券池提供归档简称，不能刷新现行字典。
+            if series == "UNIVERSE" and source == "exchange-reference" and function == "after-close-universe":
+                for body in values.values():
+                    self._save_current_security_names(cursor, snapshot_security_names(body), utc(captured))
+            return revisions
 
         return self._write_with_deadlock_retry(write, job=job, symbol=symbol)
 
@@ -688,13 +873,17 @@ class MySQLStore:
     def universe_on_day(self, kind: str, key: str, day: str, visible: datetime) -> Revision | None:
         """先选择最新可见修订 ID，再取证券池正文。"""
         with self.cursor() as cursor:
-            cursor.execute("""SELECT item.*,payload.body FROM quant_data_revision AS item
-                JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
-                WHERE item.id=(SELECT id FROM quant_data_revision WHERE series='UNIVERSE'
-                    AND asset_type=%s AND symbol=%s AND trade_date=%s AND available_time<=%s
-                    ORDER BY available_time DESC,id DESC LIMIT 1)""", (kind, key, day, utc(visible)))
-            row = cursor.fetchone()
+            row = self._universe_on_day_row(cursor, kind, key, day, visible)
             return self._revision(row) if row is not None else None
+
+    @staticmethod
+    def _universe_on_day_row(cursor: Any, kind: str, key: str, day: str, visible: datetime) -> dict | None:
+        cursor.execute("""SELECT item.*,payload.body FROM quant_data_revision AS item
+            JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
+            WHERE item.id=(SELECT id FROM quant_data_revision WHERE series='UNIVERSE'
+                AND asset_type=%s AND symbol=%s AND trade_date=%s AND available_time<=%s
+                ORDER BY available_time DESC,id DESC LIMIT 1)""", (kind, key, day, utc(visible)))
+        return cursor.fetchone()
 
     def latest_universe(self, kind: str, key: str, visible: datetime) -> Revision | None:
         """取最近已归档证券池的官方上市日期，供按代码补采。"""
@@ -704,15 +893,6 @@ class MySQLStore:
                 WHERE item.id=(SELECT id FROM quant_data_revision WHERE series='UNIVERSE'
                     AND asset_type=%s AND symbol=%s AND available_time<=%s
                     ORDER BY trade_date DESC,available_time DESC,id DESC LIMIT 1)""", (kind, key, utc(visible)))
-            row = cursor.fetchone()
-            return self._revision(row) if row is not None else None
-
-    def universe_by_id(self, revision_id: int) -> Revision | None:
-        """读取任务固定的证券池，证据到期时返回空。"""
-        with self.cursor() as cursor:
-            cursor.execute("""SELECT item.*,payload.body FROM quant_data_revision AS item
-                JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
-                WHERE item.id=%s AND item.series='UNIVERSE'""", (revision_id,))
             row = cursor.fetchone()
             return self._revision(row) if row is not None else None
 

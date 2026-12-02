@@ -19,6 +19,10 @@ def main() -> int:
     serve.add_argument("--config", choices=("dev", "prod"), help="选择 .env.dev 或 .env.prod")
     evidence = subparsers.add_parser("quant-import-evidence", help="导入已复核的历史量化证据")
     evidence.add_argument("--file", required=True, help="含真实可见时间和来源的量化证据 JSON 文件")
+    names = subparsers.add_parser("quant-backfill-security-names", help="同步证券简称并回填量化展示明细")
+    names.add_argument("--file", help="现行股票及指数简称 JSON 文件")
+    names.add_argument("--dry-run", action="store_true", help="预览导入后的回填结果，不写库")
+    names.add_argument("--after-job", help="上次已完成的任务 ID，按任务 ID 接续回填")
     sources = subparsers.add_parser("sources", help="只读输出第三方数据源说明，不检测源健康")
     sources.add_argument("--json", action="store_true", help="输出完整静态元数据 JSON")
     args = parser.parse_args()
@@ -37,6 +41,9 @@ def main() -> int:
 
     settings = get_settings()
     configure_logging(settings.service_log_level, args.command)
+
+    if args.command == "quant-backfill-security-names":
+        return _backfill_quant_security_names(settings, args)
 
     if args.command == "quant-import-evidence":
         import json
@@ -99,3 +106,40 @@ def main() -> int:
         if client is not None:
             client.close()
         LOGGER.info("任务 %s 总耗时 %.2f 秒", args.command, time.monotonic() - started)
+
+
+def _backfill_quant_security_names(settings, args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from app.quant.requests import uuid_text
+    from app.quant.security_names import parse_name_import
+    from app.quant.store import MySQLStore, utc
+
+    if not settings.quant_mysql_host:
+        LOGGER.error("量化 MySQL 未配置")
+        return 1
+    store = MySQLStore(settings)
+    preview = None
+    imported = 0
+    try:
+        after_job = uuid_text(args.after_job) if args.after_job else None
+        if args.file:
+            observed_at, names = parse_name_import(json.loads(Path(args.file).read_text(encoding="utf-8")))
+            imported = len(names)
+            if args.dry_run:
+                preview = utc(observed_at), names
+            else:
+                store.import_current_security_names(names, observed_at)
+
+        def report(job_id, counts):
+            LOGGER.info("量化简称回填进度 dryRun=%s lastCompletedJob=%s scanned=%d",
+                        args.dry_run, job_id, counts["scanned"])
+
+        counts = store.backfill_security_names(dry_run=args.dry_run, after_job=after_job,
+                                               preview=preview, on_progress=report)
+    except Exception as exc:
+        LOGGER.error("量化简称回填失败 type=%s", type(exc).__name__)
+        return 1
+    LOGGER.info("量化简称回填完成 dryRun=%s seedRows=%d counts=%s", args.dry_run, imported, counts)
+    return 0

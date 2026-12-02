@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS quant_analysis_row (
     section VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '明细分区，如覆盖、候选、因子、证据或采集进度',
     row_index INT UNSIGNED NOT NULL COMMENT '同一任务和分区内从零开始的行序号',
     body JSON NOT NULL COMMENT '结果明细或采集断点的 JSON 正文',
+    security_name VARCHAR(100) NULL COMMENT '用于展示的证券简称',
+    security_name_source VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin NULL COMMENT '简称来源，ARCHIVED 归档或 CURRENT 现行字典',
     strategy_key VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin
         GENERATED ALWAYS AS (CASE WHEN section = 'candidates' THEN JSON_UNQUOTE(JSON_EXTRACT(body, '$.strategy')) END) VIRTUAL
         COMMENT '候选策略筛选键',
@@ -69,3 +71,11 @@ CREATE TABLE IF NOT EXISTS quant_analysis_row (
     KEY ix_quant_row_symbol (job_id, section, symbol_key, row_index),
     CONSTRAINT fk_quant_analysis_job FOREIGN KEY (job_id) REFERENCES quant_analysis_job(job_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='量化任务结果明细与采集断点表';
+
+CREATE TABLE IF NOT EXISTS quant_security_name (
+    asset_type VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '资产类型，如股票或指数',
+    symbol VARCHAR(12) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '证券代码，指数含市场前缀',
+    security_name VARCHAR(100) NOT NULL COMMENT '现行证券简称，仅用于展示',
+    observed_time DATETIME(6) NOT NULL COMMENT '简称观察时间，以 UTC 保存',
+    PRIMARY KEY (asset_type, symbol)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='量化展示证券简称字典';

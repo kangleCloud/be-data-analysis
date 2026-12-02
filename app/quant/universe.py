@@ -49,11 +49,6 @@ class UniverseSnapshot:
         }
 
 
-def snapshot_security_names(body: dict) -> dict[tuple[str, str], str]:
-    """旧证券池未归档简称时保留空名映射。"""
-    return {(kind, symbol): name for kind, symbol, name in body.get("securityNames", ())}
-
-
 def verified_universe(day: str, asset_type: str, body: Any, source: str, available_at: datetime) -> UniverseSnapshot:
     """用同一研究日可核验的完整成员范围复原历史证券池。"""
     if not isinstance(body, dict) or body.get("complete") is not True:

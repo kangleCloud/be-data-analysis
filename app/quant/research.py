@@ -16,8 +16,9 @@ from app.quant.history import (
 )
 from app.quant.pool import Instrument
 from app.quant.requests import PHASES, STRATEGIES
+from app.quant.security_names import snapshot_security_names
 from app.quant.store import PinnedSeries, digest, three_year_boundary, universe_key
-from app.quant.universe import UniverseSnapshot, snapshot_security_names
+from app.quant.universe import UniverseSnapshot
 from app.runtime.source_execution import SourceBusyError, completed, source_batch
 
 LOGGER = logging.getLogger(__name__)
@@ -174,43 +175,6 @@ class QuantResearch:
         return next((value for value in reversed(versions)
                      if revision_id is None or value.revision_id == revision_id), None)
 
-    def attach_task_security_names(self, owner: str, task: dict, page: dict) -> dict:
-        """从已授权任务固定的证券池或当日可见的归档补充证券简称。"""
-        rows = [row for row in page["list"] if row.get("symbol") and not row.get("securityName")]
-        if not rows:
-            return page
-        summary = task.get("result") or {}
-        kind = summary.get("assetType")
-        revision_id = summary.get("universeRevisionId")
-        if task["kind"] == "BACKTEST" and revision_id is None:
-            frozen = self.store.run_input(owner, task["jobId"]) or {}
-            revision_id = frozen.get("universeRevisionId")
-        if revision_id is not None:
-            revision = self.store.universe_by_id(revision_id)
-        else:
-            if task["kind"] == "BACKTEST":
-                return page
-            day = summary.get("asOf") if task["kind"] == "RESEARCH" else None
-            if day is None and summary.get("requestedStartDate") == summary.get("requestedEndDate"):
-                day = summary.get("requestedEndDate")
-            types = {row.get("assetType") for row in rows if row.get("assetType")}
-            if kind is None and len(types) == 1:
-                kind = next(iter(types))
-            group = summary.get("group") or ("MAIN" if kind == "STOCK" else None)
-            if not day or kind != "STOCK" or not group:
-                return page
-            day_end = datetime.combine(date.fromisoformat(day), time.max, SHANGHAI)
-            # 对于未固定证券池的旧任务，名称必须在研究日及任务截止前可见。
-            task_cutoff = datetime.fromisoformat(summary.get("signalAt") or task["updatedAt"])
-            revision = self.universe_revision(kind, group, day, min(day_end, task_cutoff))
-        if revision is not None:
-            names = snapshot_security_names(revision.body)
-            for row in rows:
-                name = names.get((row.get("assetType") or kind, row["symbol"]))
-                if name:
-                    row["securityName"] = name
-        return page
-
     def coverage_audit(self, asset_type: str, group: str, day: str, status: str | None,
                        page: int, size: int) -> dict:
         """仅用归档日历、证券池、日线和资格证据审计当日。"""
@@ -266,15 +230,15 @@ class QuantResearch:
                         state, reason = "COVERED", None
                     if status is None or state == status:
                         row = _coverage(item, state, reason=reason)
-                        if key in names:
-                            row["securityName"] = names[key]
                         if daily is not None:
                             row.update(source=daily.source, sourceFunction=daily.source_function)
                             if daily.body.get("amountSource") is not None:
                                 row["amountSource"] = daily.body["amountSource"]
                         rows.append(row)
         offset = (page - 1) * size
-        return {**result, "list": rows[offset:offset + size], "total": len(rows)}
+        entries = rows[offset:offset + size]
+        self.store.name_market_rows(entries, names, asset_type)
+        return {**result, "list": entries, "total": len(rows)}
 
     def _collection_scope(self, job, asset_type, group, day):
         params = job["parameters"]
@@ -413,7 +377,7 @@ class QuantResearch:
         frozen = job.get("run_input") or {}
         if "calendarDates" in frozen:
             dates, refs = frozen["calendarDates"], list(frozen["calendarRefs"])
-            complete = frozen["calendarComplete"]
+            complete = frozen.get("calendarComplete", True)
         elif "calendarDates" in params:
             dates, refs = params["calendarDates"], list(params["calendarRefs"])
             complete = params.get("calendarComplete", True)
@@ -546,11 +510,10 @@ class QuantResearch:
                 if row["status"] in ("NOT_ELIGIBLE", "RISK") or not expected:
                     ready[index] = {"coverage": row, "refs": reference_ids}
                 else:
-                    targets = needed
-                    if not needed and targets == [] and expected:
+                    if not needed:
                         row.update(reason=row["reason"] or "已有日线覆盖，已保留",
                                    startDate=expected[0], endDate=expected[-1])
-                    work.append(_DailyWork(index, instrument, row, missing=targets, refs=tuple(reference_ids),
+                    work.append(_DailyWork(index, instrument, row, missing=needed, refs=tuple(reference_ids),
                                            stock_expected=needed))
             self.store.save_progress(job, ready)
             if not work:

@@ -20,11 +20,46 @@ Python 负责行情采集、MySQL 入库、日频因子、回测、任务持久�
 
 ## 部署与清洁重建
 
-已有量化库在发布 Python 前执行 `source sql/add_quant_row_indexes.sql`，为候选策略和因子证券代码的分页查询补上索引。沿用原研究库、任务结果和历史证据。新库的初始化脚本已包含这两个索引。
+已有量化库在发布 Python 前执行 `source sql/add_quant_row_indexes.sql` 和 `source sql/add_quant_security_names.sql`。新库由 `sql/quant_research.sql` 初始化。迁移保留原研究库、任务结果和历史证据。
 
-需要清洁重建时，先停止所有旧量化写入者，确认所选库是量化专库。在本仓库根目录通过 MySQL 客户端执行 `source sql/rebuild_quant_research.sql`。脚本仅删除 `quant_analysis_row`、`quant_analysis_job`、`quant_data_revision`、`quant_data_series` 和 `quant_data_payload`，随后用新版 DDL 重建。该动作不可逆，任务、因子、报告与行情证据均需重新生成。全新数据库直接导入 `sql/quant_research.sql`。
+需要清洁重建时，先停止所有旧量化写入者，确认所选库是量化专库。在本仓库根目录通过 MySQL 客户端执行 `source sql/rebuild_quant_research.sql`。脚本删除量化任务、行情证据及名称字典六张表，随后用新版 DDL 重建。该动作不可逆，任务、因子、报告与行情证据均需重新生成。
 
 启动后可先提交主板日线采集或等待夜间自动任务。用于历史回测的可见时点证据按下文独立导入，重新拉取行情只会记录实际拉取时刻。
+
+### 证券简称同步与回填
+
+以已有管理库中可读的现行股票字典和核心指数为初始来源。将下列 SQL 的唯一结果值以 UTF-8 导出为 JSON 文件。MySQL 客户端可用 `--default-character-set=utf8mb4 --batch --raw --skip-column-names`，通过已有只读凭据选择管理库。
+
+```sql
+SELECT JSON_OBJECT(
+    'observedAt', DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ'),
+    'securities', COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+        'assetType', asset_type, 'symbol', symbol, 'securityName', name
+    )), JSON_ARRAY())
+)
+FROM (
+    SELECT 'STOCK' AS asset_type, code AS symbol, name
+    FROM stock_symbol_dictionary
+    WHERE is_deleted = 0 AND TRIM(name) <> '' AND (
+        (market = 'SH' AND code REGEXP '^(600|601|603|605)[0-9]{3}$')
+        OR (market = 'SZ' AND code REGEXP '^(000|001|002|003)[0-9]{3}$')
+    )
+    UNION ALL
+    SELECT 'INDEX', LOWER(code), name
+    FROM market_index_config
+    WHERE is_deleted = 0 AND TRIM(name) <> '' AND LOWER(code) REGEXP '^(sh|sz)[0-9]{6}$'
+) AS securities;
+```
+
+用与待发布 Python 服务一致的私有量化库配置执行。以下示例选择已单独授权的生产发布环境。`--dry-run` 以文件与库中已有字典合并后的结果预览，无写入。导入文件和回填可重跑，回填每批最多修改 500 条。中断后使用日志最后一个成功完成的 `lastCompletedJob` 接续。任务内已提交的结果会保留，先前的 `CURRENT` 只有找到归档简称时才升级为 `ARCHIVED`。
+
+```bash
+APP_ENV=prod python -m app quant-backfill-security-names --file /path/to/security-names.json --dry-run
+APP_ENV=prod python -m app quant-backfill-security-names --file /path/to/security-names.json
+APP_ENV=prod python -m app quant-backfill-security-names --after-job "$last_completed_job"
+```
+
+先应用迁移并导入名称，再发布 Python。在确认 12 月 1 日的旧排名、任务行情明细和按日对账都由 Python 返回 `securityName` 后切换 Spring Boot。核对抽样行的排名、分数和 `dataVersion`，以及字典仍无法匹配的行数。运行中可能由旧 Python 刚完成的任务可在切换后再执行一次回填确认。
 
 ## 数据版本、缺口与回测
 
@@ -58,7 +93,7 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 
 手动研究固定使用申请的 `asOf`。历史日的信号截止为该日上海时间 23:59:59，只读取该时点前可见的版本。补齐历史日时，需导入当日证券池、成员历史状态与交易日历，并保证用于因子的日线、复权与基准证据在信号截止前可见。证券池成员资格与 `STATUS` 分别验证。今天采集的名单或行情保留实际采集时点，不能填作历史可见证据；`availableAt` 要来自可核验来源的原始发布时间。
 
-自动证券池归档当日股票的官方简称和基准指数名称。任务明细优先读取任务固定的证券池名称。未固定证券池且范围和研究日明确时，只查该日截至任务截止前可见的证券池。对账显示该日可见的名称。历史快照没有简称时，接口省略 `securityName`，工作台可显示 `—`。
+自动证券池归档当日股票的官方简称和基准指数名称，并在量化库刷新现行名称。候选、覆盖、因子、委托和成交明细在任务完成时按 `ARCHIVED` 或 `CURRENT` 保存展示名称。行情明细和对账为当前页先取归档名称，再对缺名证券批量读取现行字典。接口仅在找到名称时返回 `securityName`。证券代码、排名、因子结果和证据版本继续从原归档读取。
 
 ## 内部异步契约
 
