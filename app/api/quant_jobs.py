@@ -8,6 +8,8 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
+from app.quant.fundamental_preview import FundamentalPreview, PreviewRateLimited, PreviewUnavailable
+from app.quant.fundamental_store import FundamentalStore
 from app.quant.history import SHANGHAI, validate_symbol
 from app.quant.requests import (
     KINDS, PERIODS, SECTIONS, STATUSES, STRATEGIES, backtest_options_for, bounded_date,
@@ -20,17 +22,21 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
 
 
-def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
+def create_quant_jobs_router(settings: Any, store: Any, *, redis_factory=None) -> APIRouter:
     """支持 Java 中转的量化任务申请、读取及数据分页。"""
     router = APIRouter(prefix="/internal/quant/v2/jobs", tags=["量化研究任务"])
     archive = QuantResearch(store, None)
+    fundamentals = FundamentalStore(store)
+    preview = FundamentalPreview(settings, redis_factory=redis_factory)
 
-    def authorize(token: Annotated[str | None, Header(alias="X-Internal-Token")] = None) -> None:
+    def authenticate(token: Annotated[str | None, Header(alias="X-Internal-Token")] = None) -> None:
         expected = settings.stock_monitor_internal_token.get_secret_value()
         if not expected:
             raise HTTPException(503, "内部接口令牌未配置")
         if token is None or not hmac.compare_digest(token, expected):
             raise HTTPException(401, "内部接口认证失败")
+
+    def authorize(_authenticated: Annotated[None, Depends(authenticate)]) -> None:
         if store is None:
             raise HTTPException(503, "量化 MySQL 未配置")
 
@@ -105,6 +111,21 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(422, str(exc)) from exc
         return db(store.minute_archive, symbol, day, period, pageNum, pageSize)
 
+    @router.get("/fundamentals/preview", summary="实时核验单股基本面和公告", dependencies=[Depends(authenticate)])
+    def fundamental_preview(ownerId: str, symbol: str) -> dict:
+        identity(ownerId)
+        try:
+            validate_symbol("STOCK", symbol)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            return preview.read(symbol)
+        except PreviewRateLimited as exc:
+            raise HTTPException(429, "基本面实时核验过于频繁",
+                                headers={"Retry-After": str(exc.retry_after)}) from exc
+        except PreviewUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+
     @router.get("/{job_id}", summary="读取量化任务状态及摘要", dependencies=[Depends(authorize)])
     def detail(job_id: str, ownerId: str) -> dict:
         owner, job = identity(ownerId, job_id)
@@ -118,6 +139,18 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
                 boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
                 saved["replayable"] = saved["replayDataFrom"] >= boundary
         return result
+
+    @router.get("/{job_id}/fundamentals", summary="读取研究信号时点的基本面和公告", dependencies=[Depends(authorize)])
+    def fundamental_detail(job_id: str, ownerId: str, symbol: str) -> dict:
+        owner, job = identity(ownerId, job_id)
+        try:
+            validate_symbol("STOCK", symbol)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        cutoff = db(fundamentals.research_cutoff, owner, job, symbol)
+        if cutoff is None:
+            raise HTTPException(404, "量化任务或任务内证券不存在")
+        return db(fundamentals.view, symbol, *cutoff)
 
     @router.get("/{job_id}/rows", summary="分页查看原始行情或量化结果明细", dependencies=[Depends(authorize)])
     def rows(job_id: str, ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,

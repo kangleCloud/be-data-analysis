@@ -31,6 +31,11 @@ JOB_FIELDS = ("jobId", "requestId", "kind", "status", "quality", "createdAt", "u
 JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality,
                   create_time AS createdAt, update_time AS updatedAt, result, error,
                   CASE WHEN kind='RESEARCH' THEN JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.asOf')) END AS researchDate"""
+FUNDAMENTAL_JOB = "(kind='COLLECT' AND (parameters->>'$.dataType' <=> 'FUNDAMENTALS'))"
+# 旧量化 worker 仅领取普通排队或运行状态，单股基本面用独立的内部状态。
+FUND_QUEUE, FUND_RUN = "FUND_QUEUE", "FUND_RUN"
+PUBLIC_JOB_STATUS = {FUND_QUEUE: "QUEUED", FUND_RUN: "RUNNING"}
+FUNDAMENTAL_JOB_STATUS = {public: internal for internal, public in PUBLIC_JOB_STATUS.items()}
 PRUNE_FACTOR = """(target.series NOT IN ('QFQ','HFQ') OR EXISTS (
                        SELECT 1 FROM quant_data_revision newer WHERE newer.series=target.series
                        AND newer.asset_type=target.asset_type AND newer.symbol=target.symbol
@@ -138,6 +143,7 @@ class MySQLStore:
         if row is None:
             return None
         result = {key: row[key] for key in JOB_FIELDS}
+        result["status"] = PUBLIC_JOB_STATUS.get(result["status"], result["status"])
         result["createdAt"] = local_iso(result["createdAt"])
         result["updatedAt"] = local_iso(result["updatedAt"])
         result["result"] = json.loads(result["result"]) if result["result"] is not None else None
@@ -148,12 +154,13 @@ class MySQLStore:
     def submit(self, owner: str, request_id: str, kind: str, parameters: dict) -> dict:
         """按申请人和请求 ID 幂等入队。"""
         request_hash, job_id = digest([kind, parameters]), str(uuid4())
+        status = FUND_QUEUE if kind == "COLLECT" and parameters.get("dataType") == "FUNDAMENTALS" else "QUEUED"
         with self.cursor() as cursor:
             cursor.execute("""INSERT INTO quant_analysis_job
                 (job_id, owner_id, request_id, kind, status, request_hash, parameters, create_time, update_time)
-                VALUES (%s,%s,%s,%s,'QUEUED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                VALUES (%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
                 ON DUPLICATE KEY UPDATE job_id=job_id""",
-                (job_id, owner, request_id, kind, request_hash, canonical(parameters)))
+                (job_id, owner, request_id, kind, status, request_hash, canonical(parameters)))
             cursor.execute(f"""SELECT {JOB_COLUMNS}, request_hash FROM quant_analysis_job
                 WHERE owner_id=%s AND request_id=%s""", (owner, request_id))
             row = cursor.fetchone()
@@ -176,7 +183,10 @@ class MySQLStore:
         if kind is not None:
             where += " AND kind=%s"
             args.append(kind)
-        if status is not None:
+        if status in FUNDAMENTAL_JOB_STATUS:
+            where += " AND status IN (%s,%s)"
+            args.extend((status, FUNDAMENTAL_JOB_STATUS[status]))
+        elif status is not None:
             where += " AND status=%s"
             args.append(status)
         with self.cursor() as cursor:
@@ -514,25 +524,39 @@ class MySQLStore:
             row = cursor.fetchone()
             return self._revision(row) if row else None
 
-    def claim(self) -> dict | None:
+    def claim(self, *, fundamentals: bool = False) -> dict | None:
         """原子领取最早工作或恢复租约过期的工作。"""
         with self.cursor() as cursor:
-            cursor.execute("""SELECT job_id, kind, owner_id, parameters, started_time, run_input FROM quant_analysis_job
-                WHERE (status='QUEUED' OR (status='RUNNING' AND lease_until < UTC_TIMESTAMP(6)))
+            if fundamentals:
+                cursor.execute(f"""SELECT 1 FROM quant_analysis_job WHERE NOT {FUNDAMENTAL_JOB}
+                    AND status IN ('QUEUED','RUNNING') LIMIT 1""")
+                if cursor.fetchone() is not None:
+                    return None
+            if fundamentals:
+                # 未终结的旧基本面任务可由专用 worker 首次换领到独立状态。
+                queued, running = "status IN ('QUEUED',%s)", "status IN ('RUNNING',%s)"
+                job_type, args = FUNDAMENTAL_JOB, (FUND_QUEUE, FUND_RUN)
+            else:
+                queued, running = "status='QUEUED'", "status='RUNNING'"
+                job_type, args = f"NOT {FUNDAMENTAL_JOB}", ()
+            cursor.execute(f"""SELECT job_id, kind, owner_id, parameters, started_time, run_input FROM quant_analysis_job
+                WHERE ({queued} OR ({running} AND lease_until < UTC_TIMESTAMP(6)))
+                  AND {job_type}
                 ORDER BY CASE
                     WHEN JSON_EXTRACT(parameters,'$.historyBackfill') IS NOT NULL THEN 2
                     WHEN owner_id='SYSTEM' THEN 0
                     WHEN kind='COLLECT' AND JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.mode'))='FILL_GAPS'
                          AND JSON_EXTRACT(parameters,'$.startDate') IS NOT NULL THEN 2
-                    ELSE 1 END, create_time, job_id LIMIT 1 FOR UPDATE SKIP LOCKED""")
+                    ELSE 1 END, create_time, job_id LIMIT 1 FOR UPDATE SKIP LOCKED""", args)
             row = cursor.fetchone()
             if row is None:
                 return None
             token = str(uuid4())
             started = row["started_time"] or datetime.now(timezone.utc).replace(tzinfo=None)
-            cursor.execute("""UPDATE quant_analysis_job SET status='RUNNING', worker_token=%s,
+            cursor.execute("""UPDATE quant_analysis_job SET status=%s, worker_token=%s,
                 started_time=%s, lease_until=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 60 SECOND),
-                update_time=UTC_TIMESTAMP(6) WHERE job_id=%s""", (token, started, row["job_id"]))
+                update_time=UTC_TIMESTAMP(6) WHERE job_id=%s""",
+                (FUND_RUN if fundamentals else "RUNNING", token, started, row["job_id"]))
             return {**row, "parameters": json.loads(row["parameters"]), "worker_token": token,
                     "run_input": json.loads(row["run_input"]) if row["run_input"] else None,
                     "started_time": started.replace(tzinfo=timezone.utc)}
@@ -542,14 +566,22 @@ class MySQLStore:
         with self.cursor() as cursor:
             return cursor.execute("""UPDATE quant_analysis_job
                 SET lease_until=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 60 SECOND)
-                WHERE job_id=%s AND worker_token=%s AND status='RUNNING' AND lease_until>=UTC_TIMESTAMP(6)""",
-                (job["job_id"], job["worker_token"])) == 1
+                WHERE job_id=%s AND worker_token=%s AND status IN ('RUNNING',%s) AND lease_until>=UTC_TIMESTAMP(6)""",
+                (job["job_id"], job["worker_token"], FUND_RUN)) == 1
+
+    def relinquish(self, job: dict) -> None:
+        """有效领取者可将低优先级任务立即交回队列。"""
+        with self.cursor() as cursor:
+            self._lock_owner(cursor, job)
+            cursor.execute(f"""UPDATE quant_analysis_job SET status=CASE WHEN {FUNDAMENTAL_JOB} THEN %s ELSE 'QUEUED' END,
+                worker_token=NULL,lease_until=NULL,update_time=UTC_TIMESTAMP(6) WHERE job_id=%s""",
+                (FUND_QUEUE, job["job_id"]))
 
     @staticmethod
     def _lock_owner(cursor: Any, job: dict) -> None:
         cursor.execute("""SELECT job_id FROM quant_analysis_job WHERE job_id=%s AND worker_token=%s
-            AND status='RUNNING' AND lease_until>=UTC_TIMESTAMP(6) FOR UPDATE""",
-            (job["job_id"], job["worker_token"]))
+            AND status IN ('RUNNING',%s) AND lease_until>=UTC_TIMESTAMP(6) FOR UPDATE""",
+            (job["job_id"], job["worker_token"], FUND_RUN))
         if cursor.fetchone() is None:
             raise LeaseLostError("量化任务租约已失效")
 
@@ -569,10 +601,12 @@ class MySQLStore:
             return json.loads(row["run_input"]) if row and row["run_input"] else None
 
     def finish(self, job: dict, quality: str | None, result: dict | None,
-               rows: dict[str, list[dict]], error: str | None = None, *, followup: tuple | None = None) -> None:
+               rows: dict[str, list[dict]], error: str | None = None, *, followup: tuple | None = None,
+               archive: Callable[[Any], Any] | None = None) -> None:
         """在有效领取者的事务中一起保存明细、终态与系统后续研究。"""
-        with self.cursor() as cursor:
-            self._lock_owner(cursor, job)
+        def write(cursor):
+            if archive is not None:
+                archive(cursor)
             cursor.execute("DELETE FROM quant_analysis_row WHERE job_id=%s AND section='progress'", (job["job_id"],))
             named = [(section, index, row) for section in NAMED_SECTIONS
                      for index, row in enumerate(rows.get(section, ())) if row.get("symbol")]
@@ -595,6 +629,12 @@ class MySQLStore:
                     VALUES (%s,%s,%s,%s,'QUEUED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
                     ON DUPLICATE KEY UPDATE job_id=job_id""",
                     (str(uuid4()), owner, request_id, kind, digest([kind, parameters]), canonical(parameters)))
+        if archive is not None:
+            self._write_with_deadlock_retry(write, job=job, symbol=job["parameters"].get("symbol", ""))
+        else:
+            with self.cursor() as cursor:
+                self._lock_owner(cursor, job)
+                write(cursor)
 
     def progress(self, job: dict) -> dict[int, dict]:
         """读取已完成的标的采集，以便任务重领时从失败或未处理的标的继续。"""

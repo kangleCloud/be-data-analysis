@@ -2,6 +2,8 @@
 
 工作台创建 `BACKTEST` 任务，由 Python 从数据库加载固定的历史证券、行情和开盘证据，再调用 AKQuant 0.4.7 日频引擎。用户可选择已归档研究任务或有可比历史状态的自选标的。只支持 `frequency=daily`、`signalTime=close`；第一个交易日的收盘信号最早于下一交易日开盘尝试买入，买入后最早下一交易日卖出。证券范围为沪深主板 A 股，比较基准为沪深 300。
 
+回测收盘信号使用与选股研究相同的 `2.0.0` 评分。确认因子缺失时按 0.5 位次计入，入选所需的原策略因子和交易证据仍须齐备。[因子口径](data-and-factors.md)
+
 ## 请求
 
 - `strategy`：`short`、`medium`、`long`；`assetType` 为 `STOCK`，`group` 为 `MAIN`；`dataVersion`、`factorVersion`：非空版本标识。

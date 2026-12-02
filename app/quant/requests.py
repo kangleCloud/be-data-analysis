@@ -92,6 +92,11 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
     if kind == "COLLECT":
         data_type = parameters.get("dataType")
         asset_type, symbol = parameters.get("assetType"), parameters.get("symbol")
+        if data_type == "FUNDAMENTALS":
+            if asset_type != "STOCK" or set(parameters) != {"dataType", "assetType", "symbol"}:
+                raise ValueError("基本面补采仅支持指定一只沪深主板股票")
+            validate_symbol("STOCK", symbol)
+            return {"dataType": data_type, "assetType": asset_type, "symbol": symbol}
         if data_type == "DAILY":
             mode = parameters.get("mode", "FILL_GAPS")
             if mode not in ("FILL_GAPS", "RECHECK"):

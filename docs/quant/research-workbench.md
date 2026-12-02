@@ -20,9 +20,9 @@ Python 负责行情采集、MySQL 入库、日频因子、回测、任务持久�
 
 ## 部署与清洁重建
 
-已有量化库在发布 Python 前执行 `source sql/add_quant_row_indexes.sql` 和 `source sql/add_quant_security_names.sql`。新库由 `sql/quant_research.sql` 初始化。迁移保留原研究库、任务结果和历史证据。
+已有量化库在发布 Python 前执行 `source sql/add_quant_row_indexes.sql`、`source sql/add_quant_security_names.sql` 和 `source sql/add_quant_fundamentals.sql`。新库由 `sql/quant_research.sql` 初始化。迁移保留原研究库、任务结果和历史证据。
 
-需要清洁重建时，先停止所有旧量化写入者，确认所选库是量化专库。在本仓库根目录通过 MySQL 客户端执行 `source sql/rebuild_quant_research.sql`。脚本删除量化任务、行情证据及名称字典六张表，随后用新版 DDL 重建。该动作不可逆，任务、因子、报告与行情证据均需重新生成。
+需要清洁重建时，先停止所有旧量化写入者，确认所选库是量化专库。在本仓库根目录通过 MySQL 客户端执行 `source sql/rebuild_quant_research.sql`。脚本删除量化任务、行情证据、名称字典及基本面表，随后用新版 DDL 重建。该动作不可逆，任务、因子、报告与行情证据均需重新生成。
 
 启动后可先提交主板日线采集或等待夜间自动任务。用于历史回测的可见时点证据按下文独立导入，重新拉取行情只会记录实际拉取时刻。
 
@@ -68,7 +68,7 @@ APP_ENV=prod python -m app quant-backfill-security-names --after-job "$last_comp
 - 日线修订保留价格行的 `source`、`sourceFunction` 与实际观察时间。跨源补额另保存 `amountSource`、`amountObservedAt`、`amountSourceVolume`（腾讯股数）和 `amountVolumeDifference`（腾讯减新浪股数，保留正负）。其修订从所需证据均已可见时生效。`sourceCounts` 按价格来源统计本次新保存的修订，`amountSupplementCount` 单列补额次数，`remainingGapCount` 只计仍缺数据的应采日期。`fallbackFailures` 记录仍未补齐的日期和原因。
 - 可从有依据的历史文件补充状态、权益、交易日历和模拟成交证据。导入前应独立核对证据出处、时间和单位，程序只能验证结构及交易口径。基准、无权益事件声明、涨跌停或开盘可成交量均不从行情推算。导入的历史 OHLCV 在进行回测前须核验股票成交量单位为股。
 - 因子使用同日可见的数据，先筛选再同策略同组比较。回测仅支持现有日频规则及三段时间区间，对无法确证权益或开盘的区间输出原因。AKQuant 策略适配器目前不支持分红等权益入账。
-- 新研究归档覆盖规则 `1.1.0`。已核验上市日前与确认全天停牌的交易日免采，复牌后重新计算连续窗口。缺少应交易日行情或必需基准、前复权、成交额证据时，显示缺口或待核验。证据齐全但观察天数不足时显示观察期未满，满足自身窗口的策略仍可参评。已确认 ST、*ST 和退市整理的证券显示风险状态并排除排名。归档保留计算使用的状态修订号，旧研究重放仍使用原规则。
+- 新研究归档覆盖规则 `1.1.0`。已核验上市日前与确认全天停牌的交易日免采，复牌后重新计算连续窗口。缺少应交易日行情或必需基准、前复权、成交额证据时，显示缺口或待核验。证据齐全但观察天数不足时显示观察期未满，满足自身窗口的策略仍可参评。已确认 ST、*ST 和退市整理的证券显示风险状态并排除排名。归档保留计算使用的状态修订号。新研究与回测使用因子及策略版本 `2.0.0`，旧版归档可查，新版提供原证据重放。
 - 行情按上海交易日期滚动保留三个自然年，保留窗口起点所需的前序复权锚点。任务及结果明细按完成日期保留三年。后台以小批量清理，输入到期后原报告可读，无法再按原版本重放。
 - 夜间自动研究固定采集完成时刻为可见截止。手动提交的普通历史研究仍以研究日末为截止。经证据补采的受控重算继续使用原研究日及固定范围，可指定更晚的证据截止，结果标注 `recomputedAfterBackfill` 和 `signalAt`。只纳入研究日及之前的交易数据，旧结果和重放输入继续保留。
 
@@ -84,7 +84,7 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 | --- | --- | --- |
 | `UNIVERSE` | `group`、`complete: true`、`members`（每项含 `symbol` 和 `benchmark`）及可选的成员 `listingDate`、`securityName` | 类型为 `STOCK`，组为 `MAIN`，基准为 `sh000300`，顶层证券代码为空。成员须来自该研究日的完整、已核验范围，上市日和证券简称须有正式出处。 |
 | `STATUS` | `listed`、`st`、`suspended` 三个布尔值，`group`、`benchmark`，以及可选的 `fullDaySuspended` | 沪深主板股票每交易日的历史状态，组为 `MAIN`。仅有明确全天停牌证据时填 `fullDaySuspended: true`，未知时省略。需要参与回测时应当在开盘前可见。 |
-| `DAILY` | `open`、`high`、`low`、`close`、`volume`。可选 `amount`、`turnover` | 价格未复权，时间真实可追溯。 |
+| `DAILY` | `open`、`high`、`low`、`close`、`volume`。可选 `amount`、`turnover` | 价格未复权，换手率为小数，时间真实可追溯。 |
 | `QFQ`、`HFQ` | `factor` 正数 | 使用对应新浪因子口径，附公开生效日期及可见时间。 |
 | `ACTIONS` | 事件数组，有事件时包含 `type`，已确认无事件时为空数组 | 缺记录表示未知，不能默认确认无事件。 |
 | `EXECUTION` | `upperLimit`、`lowerLimit`、`openBuyVolume`、`openSellVolume` | 回测要求实际能证明 09:30 的可成交量。 |
@@ -95,6 +95,18 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 
 自动证券池归档当日股票的官方简称和基准指数名称，并在量化库刷新现行名称。候选、覆盖、因子、委托和成交明细在任务完成时按 `ARCHIVED` 或 `CURRENT` 保存展示名称。行情明细和对账为当前页先取归档名称，再对缺名证券批量读取现行字典。接口仅在找到名称时返回 `securityName`。证券代码、排名、因子结果和证据版本继续从原归档读取。
 
+## 基本面与公告
+
+上海时间每天 08:00–09:00 独立串行推进。先增量查询巨潮已结束的自然日，再补最近四个已结束报告期内的公告和逐股财务指标。正式报告或财务更正优先触发同花顺刷新。在等待新报告期或发生来源故障时保留已存指标。发生量化行情、排名或回测任务时暂停本轮，已提交的公告日期和证券进度保留。
+
+同花顺的营业总收入、归母净利润或明确标注口径的净利润按元展示。同比和加权平均净资产收益率以百分点字面值返回，每股经营现金流以元每股返回。指标从采集和已知正式披露均已发生后可见。巨潮公告具备可靠时间时按来源时间可见，只有日期时使用已核验下一交易日 09:30；无法核验日期边界时保留待核验状态。界面同时显示可核验的原文链接和来源。基本面与风险提示仅供查看。
+
+展示按归档任务的 `signalAt` 截止。公告覆盖仍补齐时返回 `UNAVAILABLE`，保留已可见的公告。标题明确提示预亏、下修或非标准审计意见时显示相应风险，通用标题可打开原文。同报告期正式披露或明确转盈更正后撤销先前对应的预亏提示，保留历史公告。发布后可用两天连续完成的任务核对采集前后可见的指标和上午续跑水位。
+
+单股基本面补采全天排队，优先让出资源给已有量化任务。新申请在库内使用单股基本面专用排队和运行状态，旧版通用 worker 不会领取，接口仍显示 `QUEUED` 或 `RUNNING`。请求取四个已结束报告期的指标，以及从最早一期期末到任务执行日的巨潮公告。两路独立保存，单路失败时返回完成且数据受限，两路均失败时返回失败。公告仍按归档可见时点生效，单股查询不推进全市场日覆盖。完成摘要中的报告期数包括本次新写或复用的有效期间，公告数为本次通过校验的条数。
+
+实时核验直接返回两路当前来源快照，共用 12 秒总预算、现有源配额与冷却。所有账号和实例共用 Redis 限流，全站滚动 60 秒最多通过 100 次，同一股票每 5 秒最多通过一次。拒绝时返回 429 和 Retry-After 秒值，已通过限流的请求即使来源失败也计一次。单路成功仍可查看，双路或 Redis 不可用时返回 503。不写任务或归档。巨潮已返回且日期为今天或之前的日期级公告可立即查看，保留日期精度，精确未来时间不展示。
+
 ## 内部异步契约
 
 所有路径均位于 `/internal/quant/v2/jobs`，使用 `X-Internal-Token`。请求和结果均为原始 JSON。查询带 Java 转发的 `ownerId`。手动任务按账户隔离，系统发布的任务可由获授权的业务用户查询。
@@ -102,6 +114,8 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 - `POST /internal/quant/v2/jobs` 接收 `{requestId, ownerId, kind, parameters}`。同账户同小写 UUID 与同请求返回同一任务，不同请求返回 409。成功接收返回 202。
 - `GET /internal/quant/v2/jobs` 接收 `ownerId,pageNum,pageSize,kind?,status?`。详情为 `GET /internal/quant/v2/jobs/{jobId}`。任务状态为 `QUEUED`、`RUNNING`、`SUCCEEDED`、`FAILED`，数据质量独立于任务完成状态。研究任务在提交、列表和详情中返回原申请的 `researchDate`，已完成的重放任务按归档结果返回研究日。未知或非本人任务返回 404。
 - `GET /internal/quant/v2/jobs/{jobId}/rows` 支持 `ownerId,pageNum,pageSize,section?`，候选区段可传 `strategy`，因子区段可传 `symbol`，返回 `{list,total}`。分区为 `coverage`、`marketData`、`candidates`、`factors`、`orders`、`trades`、`equity` 和 `evidence`。日线明细按任务归档的修订读取原始 OHLC、价格来源及可见时间，存在跨源成交额时附 `amountSource`，存在相应因子时附 `qfq` 和 `hfq` 价格对象。
+- `GET /internal/quant/v2/jobs/{jobId}/fundamentals` 接收 `ownerId,symbol`。仅接受可见的已完成研究中归档的股票，返回 `symbol,signalAt,report,announcementStatus,announcements,risks`。财报无可见证据时为 `null`，公告与风险列表可为空。
+- `GET /internal/quant/v2/jobs/fundamentals/preview` 接收 `ownerId,symbol`，返回 `symbol,checkedAt,report,announcementStatus,announcements,risks,sourceStatus`。两路来源字段为 `financials` 和 `announcements`，各自标记 `AVAILABLE` 或 `UNAVAILABLE`。
 - `GET /internal/quant/v2/jobs/backtest-options` 接收 `ownerId,assetType,group,startDate,endDate,keyword?,pageNum,pageSize`，返回 `{list,total}`。范围固定为 `assetType=STOCK&group=MAIN`，按历史开盘可见状态筛选证券。每项的 `startDate`、`endDate` 是目录内观测到的覆盖边界，回测仍会逐日校验。
 - `GET /internal/quant/v2/jobs/coverage-audit` 接收 `ownerId,tradeDate,assetType?,group?,status?,pageNum,pageSize`，返回 `{list,total,tradeDate,scopeStatus}`。可选范围参数为 `assetType=STOCK` 和 `group=MAIN`。状态为 `COVERED`、`EXEMPT`、`GAP`、`UNVERIFIED` 或 `RISK`。证券池中的指数基准作为独立行返回。范围状态区分可对账、非交易日、缺日历和缺证券池。
 - `GET /internal/quant/v2/jobs/minute-archive` 接收 `ownerId,symbol,tradeDate,period,pageNum,pageSize`，返回页数据、实际首末条、来源和 `LIMITED` 或 `UNAVAILABLE`。请求过程只读取已归档版本。
@@ -109,6 +123,7 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 | kind | parameters | 用途 |
 | --- | --- | --- |
 | `COLLECT` | `{dataType:"DAILY",mode?,assetType?,group?,symbol?,symbols?,startDate?,endDate?}` 或 `{dataType:"MINUTE"或"TRADES",assetType:"STOCK",symbol,tradeDate,period?}` | 日线支持主板股票和显式指定代码的指数，整组补采使用主板股票。起止日期成对传入。默认 `FILL_GAPS` 只写缺口，`RECHECK` 重新核对并按变化追加修订。批量 `RECHECK` 的同类 `symbols` 与 `symbol` 互斥，且须明确起止日期。分钟周期为 1/5/15/30/60。采集结果保留所选日期、实际首末条和来源，分钟有已知源窗口时额外记录源窗口。 |
+| `COLLECT` | `{dataType:"FUNDAMENTALS",assetType:"STOCK",symbol}` | 单股基本面补采。完成摘要返回 `dataType,symbol,checkedAt,sourceStatus,reportCount,announcementCount`。 |
 | `RESEARCH` | `{asOf,strategy?,assetType?,group?}` | 对该日冻结的自动证券池生成隔夜候选。范围为 `STOCK/MAIN`，可省略。 |
 | `BACKTEST` | `{assetType,group,strategy,sampleIn,validation,sampleOut,costs,sourceJobId 或 symbols}` | 时间段各传 `{startDate,endDate}`，成本传佣金、最低佣金、卖出税费和滑点。选择本人或公开的归档研究任务，或传入自选的证券代码。归档证券池必须在样本内首日开盘前可见。回测使用 `STOCK/MAIN` 和 `sh000300` 基准，首领任务时固定范围。 |
 | `AI_ANALYSIS` | `{resultJobId,symbol?}` | 解读本人或公开系统结果。单标的解读仅用于选股研究。 |

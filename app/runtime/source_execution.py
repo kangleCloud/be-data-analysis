@@ -30,7 +30,7 @@ LOGGER = logging.getLogger(__name__)
 quant_job_id: ContextVar[str | None] = ContextVar("quant_job_id", default=None)
 PREFIX = "stock:source-control:v1:"
 GLOBAL_LIMIT = 6
-SOURCE_LIMITS = {"ths": 3, "xq": 3, "sina": 4, "tencent": 2, "sse": 2, "szse": 2, "bse": 2}
+SOURCE_LIMITS = {"ths": 3, "xq": 3, "sina": 4, "tencent": 2, "sse": 2, "szse": 2, "bse": 2, "cninfo": 1}
 LEASE_SECONDS = 30
 RENEW_SECONDS = 10
 CLEANUP_SECONDS = 2
@@ -515,7 +515,7 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: tuple[str, str]
 class SourceExecutor:
     """父进程等待/续租/回收独立 spawn 源进程，不写任何业务快照。"""
     def __init__(self, redis_url: str, read_seconds: float = 15, *, client: Any = None,
-                 context: Any = None, lane: str = "reference", mode: str = "auto", worker: Callable[..., None] = _source_worker) -> None:
+                 context: Any = None, lane: str | None = "reference", mode: str = "auto", worker: Callable[..., None] = _source_worker) -> None:
         if mode not in {"auto", "manual"}:
             raise ValueError("采集模式必须为 auto 或 manual")
         self.redis_url, self.read_seconds = redis_url, read_seconds
@@ -539,6 +539,10 @@ class SourceExecutor:
     @contextmanager
     def batch(self, guard: tuple[str, str] | None = None,
               deadline: float | None = None) -> Iterator[None]:
+        if self.lane is None:
+            with self._batch_locked(guard, deadline):
+                yield
+            return
         with collection_entry(self.control.client, lane=self.lane, mode=self.mode) as acquired:
             if not acquired:
                 raise SourceBusyError('其他采集任务正在运行')
@@ -597,7 +601,10 @@ class SourceExecutor:
             raise SourceControlError("业务任务锁已失效")
 
     def call(self, call: SourceCall) -> Any:
-        with collection_entry(self.control.client, lane=call.entry_lane or self.lane, mode=self.mode) as acquired:
+        lane = call.entry_lane or self.lane
+        if lane is None:
+            return self._call_locked(call)
+        with collection_entry(self.control.client, lane=lane, mode=self.mode) as acquired:
             if not acquired:
                 raise SourceBusyError('其他采集任务正在运行')
             return self._call_locked(call)
@@ -610,7 +617,8 @@ class SourceExecutor:
             raise ValueError("Provider 与源执行器采集模式不一致")
         if call.group not in GROUPS:
             raise ValueError("未知来源组")
-        guard = (self.guard or entry_guard(call.entry_lane or self.lane)) if self.mode == "auto" else None
+        lane = call.entry_lane or self.lane
+        guard = (self.guard or (entry_guard(lane) if lane is not None else None)) if self.mode == "auto" else None
         started = time.monotonic()
         deadline = started + call.budget_seconds
         if self.deadline is not None:

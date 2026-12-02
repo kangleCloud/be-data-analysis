@@ -21,8 +21,11 @@ from app.runtime.scheduler import run_scheduler, TASKS
 from app.calendar.scheduler import run_calendar_scheduler
 from app.api.stock_monitor import create_monitor_router
 from app.api.quant_jobs import create_quant_jobs_router
+from app.providers.akshare_fundamentals import AkShareFundamentalProvider
 from app.providers.akshare_quant import AkShareQuantProvider
 from app.providers.exchange_quant_universe import ExchangeQuantUniverseProvider
+from app.quant.fundamental_store import FundamentalStore
+from app.quant.fundamental_worker import FundamentalWorker
 from app.quant.research import QuantResearch
 from app.quant.store import MySQLStore
 from app.quant.universe import DailyUniverse
@@ -48,6 +51,7 @@ def create_app(
                  + [asyncio.create_task(run_calendar_scheduler(configured))]) if scheduler_enabled else []
         executor = None
         worker = None
+        fundamental_worker = None
         try:
             if store is not None and scheduler_enabled:
                 executor = SourceExecutor(configured.redis_url.get_secret_value(), configured.source_timeout_seconds)
@@ -57,8 +61,15 @@ def create_app(
                 engine = QuantResearch(store, provider, daily_universe=universe)
                 worker = QuantWorker(configured, store, engine, executor.control.client)
                 worker.start()
+                fundamental_executor = SourceExecutor(configured.redis_url.get_secret_value(),
+                    configured.source_timeout_seconds, client=executor.control.client, lane="fundamentals")
+                fundamental_worker = FundamentalWorker(FundamentalStore(store),
+                    AkShareFundamentalProvider(configured.source_timeout_seconds, fundamental_executor))
+                fundamental_worker.start()
             yield
         finally:
+            if fundamental_worker is not None:
+                fundamental_worker.stop()
             if worker is not None:
                 worker.stop()
             if executor is not None:
@@ -96,7 +107,7 @@ def create_app(
     application.include_router(create_jobs_router(
         configured, redis_factory=redis_factory, runner=job_runner,
     ))
-    application.include_router(create_quant_jobs_router(configured, store))
+    application.include_router(create_quant_jobs_router(configured, store, redis_factory=redis_factory))
 
     @application.get("/health", tags=["系统接口"], summary="服务健康检查")
     def health():

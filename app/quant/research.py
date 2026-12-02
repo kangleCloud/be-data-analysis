@@ -875,7 +875,8 @@ class QuantResearch:
         scope = {"assetType": asset_type, "group": group, "universeCount": len(universe)}
         if revision is not None:
             scope["universeRevisionId"] = revision.revision_id
-        summary = {"asOf": as_of, "signalAt": cutoff.isoformat(), **scope}
+        summary = {"asOf": as_of, "signalAt": cutoff.isoformat(), **scope,
+                   "factorVersion": factors.FACTOR_VERSION, "strategyVersion": factors.FACTOR_VERSION}
         if recomputed_after_backfill:
             summary["recomputedAfterBackfill"] = True
         if coverage_version is not None:
@@ -917,8 +918,7 @@ class QuantResearch:
                             "coverageStatus": evidence["status"], "reason": evidence["reason"] or
                             (None if score["eligible"] else "未达到策略入选条件")})
                         continue
-                    unavailable = [name for name, _, _ in factors.STRATEGIES[key]
-                                   if item["factors"].get(name, {}).get("value") is None]
+                    unavailable = factors.missing_required_factors(key, item["factors"])
                     why = line.get("reason") if item["quality"] == "UNVERIFIED" else (
                         "必需因子不可用：" + "、".join(unavailable) if unavailable else "未达到策略入选条件")
                     rows["candidates"].append({**identity, **score, "strategy": key, "reason": None if score["eligible"] else why})
@@ -935,7 +935,6 @@ class QuantResearch:
         if not counts["eligibleCount"] and not reasons:
             reasons.append("无满足条件且证据完备的候选")
         result = {**summary, **counts, "dataVersion": version,
-            "factorVersion": result["factorVersion"], "strategyVersion": result["factorVersion"],
             "calendarVersion": result["calendarHash"], "replayDataFrom": dates[0],
             "verifiedCount": verified_count, "insufficientDataCount": insufficient, "reasons": reasons}
         return ("LIMITED" if insufficient or snapshot.issues else "AVAILABLE"), result, rows
@@ -1308,8 +1307,8 @@ class QuantResearch:
         values = result["factors"]
         trend = values.get(trend_name, {}).get("value")
         candidate = result["scores"][strategy]
-        if trend is None or (not row["st"] and (result["quality"] == "UNVERIFIED" or any(
-                values.get(name, {}).get("value") is None for name, _, _ in factors.STRATEGIES[strategy]))):
+        if trend is None or (not row["st"] and (result["quality"] == "UNVERIFIED"
+                                               or factors.missing_required_factors(strategy, values))):
             raise ValueError("缺少当日有效选股因子或均线退出证据")
         row["signal"] = {"eligible": not row["st"] and candidate["eligible"],
                          "score": None if row["st"] else candidate["score"],
