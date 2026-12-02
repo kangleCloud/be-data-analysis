@@ -90,10 +90,10 @@ def create_monitor_router(
             source = exchange_factory() if exchange_factory else ExchangeStockProvider(
                 settings.source_timeout_seconds,
                 executor=SourceExecutor(settings.redis_url.get_secret_value(), settings.source_timeout_seconds,
-                                        client=store.client, lane="reference", mode=mode),
+                                        client=store.client, lane="market-reference", mode=mode, business="market"),
                 mode=mode,
             )
-            with collection_entry(store.client, lane="reference", mode=mode) as entered:
+            with collection_entry(store.client, lane="market-reference", mode=mode) as entered:
                 if not entered:
                     raise SourceBusyError('采集入口忙碌')
                 stocks = source.all_a_stocks()

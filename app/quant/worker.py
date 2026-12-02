@@ -4,6 +4,7 @@ from datetime import datetime, time
 from dataclasses import asdict
 import logging
 import threading
+from time import monotonic
 from uuid import NAMESPACE_URL, uuid5
 
 from app.calendar.service import CalendarService
@@ -11,8 +12,9 @@ from app.quant.history import SHANGHAI
 from app.quant.insights import DeepSeekInsights, InsightError, saved_evidence
 from app.quant.pool import Instrument
 from app.quant.requests import parameters_for
-from app.quant.research import QuantResearch, supports_replay
-from app.quant.store import LeaseLostError, three_year_boundary
+from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
+from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
+from app.runtime.source_execution import CLEANUP_SECONDS, quant_job_id
 
 LOGGER = logging.getLogger(__name__)
 SYSTEM = "SYSTEM"
@@ -46,16 +48,19 @@ class QuantWorker:
         """停止领取，正在执行的任务失去续约后可在下次启动重新领取。"""
         self.stopped.set()
         self.schedule_stopped.set()
+        executor = getattr(getattr(self.research, "provider", None), "executor", None)
+        if executor is not None:
+            executor.stop()
         for thread in (self._thread, self._scheduler):
-            if thread:
-                thread.join(timeout=1)
+            if thread and thread.ident is not None:
+                thread.join(timeout=CLEANUP_SECONDS + 1 if thread is self._thread else 1)
 
     def schedule_once(self, now: datetime) -> None:
         """仅对共享日历已确认、已经到了采集时间的交易日入队。"""
         if now.time() >= time(17, 30) and self.calendar.cached_day_status(now.date()) is True:
             day = now.date().isoformat()
             parameters = {"dataType": "DAILY", "mode": "FILL_GAPS", "assetType": "STOCK", "group": "MAIN",
-                          "startDate": three_year_boundary(now.date()).isoformat(), "endDate": day}
+                          "endDate": day}
             self.store.submit(SYSTEM, system_id("collect-auto", day), "COLLECT", parameters)
 
     def _schedule(self) -> None:
@@ -83,6 +88,7 @@ class QuantWorker:
 
     def execute(self, job: dict) -> None:
         """在独立续租周期内执行并以当前租约作提交保护。"""
+        started = monotonic()
         stop_renewal = threading.Event()
 
         def renew() -> None:
@@ -97,10 +103,11 @@ class QuantWorker:
 
         keeper = threading.Thread(target=renew, name="quant-lease", daemon=True)
         keeper.start()
+        trace = quant_job_id.set(job["job_id"])
         try:
             try:
                 quality, result, rows, followup = self._perform(job)
-            except InsightError as exc:
+            except (InsightError, MarketDataDeadlockError) as exc:
                 if not self.stopped.is_set():
                     self.store.finish(job, None, None, {}, error=str(exc))
             except ValueError as exc:
@@ -118,8 +125,11 @@ class QuantWorker:
         except LeaseLostError:
             LOGGER.info("量化任务已换领 jobId=%s", job["job_id"])
         finally:
+            quant_job_id.reset(trace)
             stop_renewal.set()
             keeper.join(timeout=1)
+            LOGGER.info("量化任务执行结束 jobId=%s kind=%s historyBackfill=%s seconds=%.2f", job["job_id"],
+                        job.get("kind"), job.get("parameters", {}).get("historyBackfill"), monotonic() - started)
 
     def _perform(self, job):
         parameters, kind = job["parameters"], job["kind"]
@@ -127,21 +137,11 @@ class QuantWorker:
         if kind == "COLLECT":
             quality, result, rows = self.research.collect(job)
             revision = result.get("universeRevisionId")
-            next_shard = result.pop("historyBackfillNext", None)
-            history = (None if revision is None or next_shard is None else {
-                "dataType": "DAILY", "mode": "FILL_GAPS", "assetType": result["assetType"], "group": result["group"],
-                "endDate": result["asOf"], "historyBackfill": next_shard, "universeRevisionId": revision,
-                **({"startDate": parameters["startDate"]} if "startDate" in parameters else {}),
-            })
             if job["owner_id"] == SYSTEM and "historyBackfill" not in parameters and revision is not None:
                 day = result["asOf"]
                 after = parameters_for("RESEARCH", {"asOf": day})
-                after["universeRevisionId"] = revision
-                if history is not None:
-                    after["queuedHistory"] = history
+                after.update(universeRevisionId=revision, signalAt=datetime.now(SHANGHAI).isoformat())
                 followup = (SYSTEM, system_id("research-auto", day), "RESEARCH", after)
-            elif history is not None:
-                followup = self._history_job(job["owner_id"], history)
         elif kind in ("RESEARCH", "BACKTEST"):
             replay = parameters.get("replayJobId")
             if replay is not None:
@@ -149,8 +149,6 @@ class QuantWorker:
             else:
                 frozen = self._freeze_input(job)
                 quality, result, rows = self._compute(self.research, kind, frozen)
-                if parameters.get("queuedHistory") is not None:
-                    followup = self._history_job(job["owner_id"], parameters["queuedHistory"])
         else:
             owner = job["owner_id"]
             source = self.store.get(owner, parameters["resultJobId"])
@@ -161,28 +159,25 @@ class QuantWorker:
             quality, rows = "LIMITED", {}
         return quality, result, rows, followup
 
-    @staticmethod
-    def _history_job(owner: str, parameters: dict) -> tuple:
-        shard = parameters["historyBackfill"]
-        version = parameters["universeRevisionId"]
-        return (owner, system_id(f"backfill-{version}-{shard}", parameters["endDate"]), "COLLECT", parameters)
-
     def _freeze_input(self, job):
         if job.get("run_input") is not None:
             return job["run_input"]
         parameters, started = job["parameters"], job["started_time"]
         visible = {key: value for key, value in parameters.items()
-                   if key not in ("universeRevisionId", "queuedHistory")}
+                   if key not in ("universeRevisionId", "queuedHistory", "signalAt", "recomputedAfterBackfill")}
         frozen = {"parameters": visible, "startedAt": started.isoformat()}
         if job["kind"] == "BACKTEST":
             universe, revision = self.research.resolve_backtest(job["owner_id"], parameters, started)
             frozen["instruments"] = [asdict(item) for item in universe]
             frozen["universeRevisionId"] = revision
         else:
+            frozen["coverageVersion"] = COVERAGE_VERSION
             frozen["universeRevisionId"] = self.research.resolve_research(parameters, started)
-            # 夜间任务可以跨零点，固定申请实际开始时刻，避免第二天才采到的数据冒充前一天可见。
+            # 系统任务与受控补采重算固定已完成采集时点。旧入队任务沿用其首次开始时点。
             if "universeRevisionId" in parameters:
-                frozen["signalAt"] = started.isoformat()
+                frozen["signalAt"] = parameters.get("signalAt", started.isoformat())
+            if parameters.get("recomputedAfterBackfill") is True:
+                frozen["recomputedAfterBackfill"] = True
         self.store.freeze_run_input(job, frozen)
         return frozen
 
@@ -197,7 +192,9 @@ class QuantWorker:
         signal = datetime.fromisoformat(frozen["signalAt"]) if "signalAt" in frozen else None
         return engine.research(parameters["asOf"], requested, asset_type=parameters.get("assetType"),
                                group=parameters.get("group"), strategy=parameters.get("strategy"),
-                               universe_revision_id=revision, signal_at=signal)
+                               universe_revision_id=revision, signal_at=signal,
+                               coverage_version=frozen.get("coverageVersion"),
+                               recomputed_after_backfill=frozen.get("recomputedAfterBackfill", False))
 
     def _replay(self, job: dict, old_id: str):
         kind, owner = job["kind"], job["owner_id"]

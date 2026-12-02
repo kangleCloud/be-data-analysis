@@ -70,13 +70,21 @@ def import_evidence(store: Any, payload: Any, now: datetime) -> int:
                 raise ValueError("权益记录需为含事件类型的数组；确认无事件时传空数组")
         elif not isinstance(body, dict):
             raise ValueError("证据正文需为对象")
-        if series == "STATUS" and not all(type(body.get(key)) is bool for key in ("listed", "st", "suspended")):
-            raise ValueError("历史状态需要明确上市、ST 与停牌值")
         if series == "STATUS":
-            if kind not in ("STOCK", "ETF") or not isinstance(body.get("group"), str) or not body["group"].strip():
-                raise ValueError("历史状态需提供已核验的可比组")
+            from app.quant.universe import STOCK_GROUP
+
+            if not all(type(body.get(key)) is bool for key in ("listed", "st", "suspended")):
+                raise ValueError("历史状态需要明确上市、ST 与停牌值")
+            if kind != "STOCK" or body.get("group") != STOCK_GROUP:
+                raise ValueError("历史状态仅支持沪深主板股票")
             validate_symbol("INDEX", body.get("benchmark"))
+            full_day = body.get("fullDaySuspended")
+            if "fullDaySuspended" in body and (type(full_day) is not bool
+                    or full_day and (not body["listed"] or not body["suspended"])):
+                raise ValueError("全天停牌证据须对应已上市且停牌的证券")
             body = {key: body[key] for key in ("listed", "st", "suspended", "group", "benchmark")}
+            if full_day is not None:
+                body["fullDaySuspended"] = full_day
         if series == "CALSPAN":
             start, end = date_text(body.get("startDate")), date_text(body.get("endDate"))
             trade_dates = body.get("tradeDates")

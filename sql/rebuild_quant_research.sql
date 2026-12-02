@@ -5,5 +5,9 @@ DROP TABLE IF EXISTS quant_analysis_job;
 DROP TABLE IF EXISTS quant_data_revision;
 DROP TABLE IF EXISTS quant_data_series;
 DROP TABLE IF EXISTS quant_data_payload;
+DROP TABLE IF EXISTS quant_security_name;
+DROP TABLE IF EXISTS quant_fundamental_notice;
+DROP TABLE IF EXISTS quant_fundamental_scan;
+DROP TABLE IF EXISTS quant_fundamental_symbol;
 
 SOURCE sql/quant_research.sql;

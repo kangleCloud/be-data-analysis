@@ -33,3 +33,8 @@ if __name__ == "__main__" and not __package__:
 # 无已证实的代码筛选参数，不默认猜测code/stockcode；实验参数须由调用者显式提供：
 # python -m app.demo --code 601991 --experimental-query '{"由调用者指定的参数名":"601991"}'
 # 仅观测原始返回的全部股票代码，不下载后续分页，不用本地过滤伪装服务端筛选。
+
+import akshare as ak
+
+stock_balance_sheet_ths_df = ak.stock_balance_sheet_ths(symbol="603236", indicator="一季度")
+print(stock_balance_sheet_ths_df)

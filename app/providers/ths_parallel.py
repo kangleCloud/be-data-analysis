@@ -12,7 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from app.runtime.source_execution import SourceControl, SourceCall, SourceControlError, RENEW_SECONDS
+from app.runtime.source_execution import QuotaKeys, SourceControl, SourceCall, SourceControlError, RENEW_SECONDS
 from app.providers.ths_paging import IndividualPaging
 
 LOGGER = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ class SlidingIndividualPages:
     """两条固定线程各独占一个Session；请求中和未消费响应合计最多两页。"""
 
     def __init__(self, paging: IndividualPaging, send: Any, control: SourceControl,
-                 call: SourceCall, keys: tuple[str, str] | None, token: str,
+                 call: SourceCall, keys: QuotaKeys, token: str,
                  guard: tuple[str, str] | None, deadline: float,
                  *, signature_factory=ths_signature) -> None:
         if call.group != 'ths' or importlib.metadata.version('akshare') != '1.20.70':
@@ -71,8 +71,7 @@ class SlidingIndividualPages:
             while not stop.wait(RENEW_SECONDS):
                 try:
                     self.control.check(keys, quota_token, self.guard)
-                    if keys is not None:
-                        self.control.renew(keys, quota_token)
+                    self.control.renew(keys, quota_token)
                 except Exception:
                     failed.set()
                     return
@@ -101,7 +100,7 @@ class SlidingIndividualPages:
             if renewal is not None:
                 stop.set()
                 renewal.join(timeout=1.2)
-            if lane == 1 and keys is not None:
+            if lane == 1:
                 self.control.release(keys, quota_token)
 
     def _check(self):
@@ -113,12 +112,12 @@ class SlidingIndividualPages:
         if lane == 1:
             quota_token = self.token + ':page'
             started = time.monotonic()
-            keys = self.control.acquire('ths', quota_token) if self.call.mode == 'auto' else None
+            keys = self.control.acquire('ths', quota_token, business=self.call.business)
             self.quota_seconds += time.monotonic() - started
-            if self.call.mode == 'auto' and keys is None:
-                LOGGER.info('资金分页无额外配额，串行继续 page=%d', page)
+            if keys is None:
+                LOGGER.info('资金分页无额外配额，串行继续 business=%s page=%d', self.call.business, page)
                 return False
-            self.extra_acquired += int(keys is not None)
+            self.extra_acquired += 1
         try:
             prepared = request.copy()
             if page:
@@ -129,7 +128,7 @@ class SlidingIndividualPages:
                                             {**options, 'stream': False, 'allow_redirects': False},
                                             keys, quota_token, sign)
         except BaseException:
-            if lane == 1 and keys is not None:
+            if lane == 1:
                 self.control.release(keys, quota_token)
             raise
         self.pending[page] = (future, lane)
@@ -183,5 +182,5 @@ class SlidingIndividualPages:
         self._retire_response()
         for future in closes:
             future.result()
-        LOGGER.info('资金分页窗口汇总 pages=%s extraAcquired=%d quotaWait=%.3f peakWindow=%d',
-                    self.paging.total, self.extra_acquired, self.quota_seconds, self.peak_window)
+        LOGGER.info('资金分页窗口汇总 business=%s pages=%s extraAcquired=%d quotaWait=%.3f peakWindow=%d',
+                    self.call.business, self.paging.total, self.extra_acquired, self.quota_seconds, self.peak_window)

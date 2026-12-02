@@ -13,6 +13,9 @@ import pandas as pd
 from akquant import OrderSide, Strategy, TimeInForce
 from akquant.backtest.fill_mode import NextOpen
 
+from app.quant.history import MAIN_BOARD
+from app.quant.universe import STOCK_GROUP
+
 BACKTEST_VERSION = "akquant-0.4.7-v1"
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _INITIAL_CASH = 10000.0
@@ -53,7 +56,7 @@ def _validate(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, 
     _require(payload.get("frequency") == "daily" and payload.get("signalTime") == "close", "仅支持日线收盘信号回测")
     strategy = payload.get("strategy")
     _require(strategy in _PERIODS, "策略必须为short、medium或long")
-    _require(payload.get("assetType") in ("STOCK", "ETF") and isinstance(payload.get("group"), str) and bool(payload["group"]), "缺少单一资产类型和可比组")
+    _require(payload.get("assetType") == "STOCK" and payload.get("group") == STOCK_GROUP, "回测仅支持沪深主板股票")
     _require(isinstance(payload.get("dataVersion"), str) and bool(payload["dataVersion"]), "缺少数据版本")
     _require(isinstance(payload.get("factorVersion"), str) and bool(payload["factorVersion"]), "缺少因子版本")
     coverage = payload.get("coverage")
@@ -90,11 +93,8 @@ def _validate(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, 
             symbol = item.get("symbol")
             _require(isinstance(symbol, str) and len(symbol) == 6 and symbol.isdigit() and symbol not in seen, "证券代码无效或重复")
             seen.add(symbol)
-            if payload["assetType"] == "STOCK":
-                _require(symbol.startswith(("600", "601", "603", "605", "000", "001", "002", "003")), "证券不属于沪深主板")
-            else:
-                _require(symbol.startswith(("1", "5")), "ETF代码无效")
-            _require(item.get("assetType") == payload["assetType"] and item.get("group") == payload["group"], "跨资产或跨可比组排名")
+            _require(symbol.startswith(MAIN_BOARD), "证券不属于沪深主板")
+            _require(item.get("assetType") == "STOCK" and item.get("group") == STOCK_GROUP, "证券须属于沪深主板可比组")
             for field in ("listed", "st", "suspended"):
                 _require(isinstance(item.get(field), bool), f"{symbol}缺少{field}状态")
             _require(_timestamp(item.get("statusAvailableAt"), "证券状态可见时间") <= datetime.combine(day_date, time(9, 30), _SHANGHAI), "证券状态在开盘时尚不可见")

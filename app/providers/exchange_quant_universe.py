@@ -13,12 +13,10 @@ from app.runtime.source_execution import SourceCall, SourceExecutor
 
 SSE_QUERY = "https://query.sse.com.cn"
 SZSE_REPORT = "https://www.szse.cn/api/report/ShowReport"
-SZSE_FUND_REPORT = "https://fund.szse.cn/api/report/ShowReport"
 SZSE_NOTICES = "https://www.szse.cn/disclosure/notice/temp/index.html"
 SZSE_CLOSE = "https://www.szse.cn/api/market/ssjjhq/getTimeData"
 SSE_REFERER = "https://www.sse.com.cn/"
 SZSE_REFERER = "https://www.szse.cn/"
-FUND_REFERER = "https://etf.sse.com.cn/fundlist/"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"}
 
 
@@ -28,26 +26,22 @@ def _get(url: str, params: dict, referer: str) -> requests.Response:
     return response
 
 
-def _sse_query(sql: str, params: dict, *, path: str = "/commonSoaQuery.do",
-               referer: str = SSE_REFERER, paged: bool = False, trade_date: str | None = None) -> list:
+def _sse_query(sql: str, params: dict, trade_date: str) -> list:
     rows = []
     page, expected = 1, None
     while True:
         paging = {"isPagination": "true", "pageHelp.pageNo": page,
                   "pageHelp.pageSize": 100, "pageHelp.beginPage": page,
-                  "pageHelp.endPage": page, "pageHelp.cacheSize": 1} if paged else {"isPagination": "false"}
-        response = _get(SSE_QUERY + path, {"sqlId": sql, **params, **paging}, referer)
-        if trade_date is not None:
-            server_day = parsedate_to_datetime(response.headers["Date"]).astimezone(ZoneInfo("Asia/Shanghai")).date()
-            if server_day.isoformat() != trade_date:
-                raise ValueError("上交所快照的服务器日期不可核验")
+                  "pageHelp.endPage": page, "pageHelp.cacheSize": 1}
+        response = _get(SSE_QUERY + "/commonSoaQuery.do", {"sqlId": sql, **params, **paging}, SSE_REFERER)
+        server_day = parsedate_to_datetime(response.headers["Date"]).astimezone(ZoneInfo("Asia/Shanghai")).date()
+        if server_day.isoformat() != trade_date:
+            raise ValueError("上交所快照的服务器日期不可核验")
         reply = response.json()
         if (not isinstance(reply, dict) or reply.get("sqlId") != sql or reply.get("actionErrors")
                 or reply.get("fieldErrors") or not isinstance(reply.get("result"), list)):
             raise ValueError("上交所数据格式无效")
         rows.extend(reply["result"])
-        if not paged:
-            return rows
         metadata = reply["pageHelp"]
         total = int(metadata["total"])
         if (int(metadata["pageNo"]) != page or total < len(rows)
@@ -69,12 +63,10 @@ def _szse_report(catalog: str) -> list:
     return payload
 
 
-def _szse_xlsx(catalog: str, tab: str, *, fund: bool = False):
+def _szse_xlsx(catalog: str, tab: str):
     import pandas as pd
 
-    url = SZSE_FUND_REPORT if fund else SZSE_REPORT
-    ref = "https://fund.szse.cn/marketdata/fundslist/index.html" if fund else SZSE_REFERER
-    reply = _get(url, {"SHOWTYPE": "xlsx", "CATALOGID": catalog, "TABKEY": tab}, ref)
+    reply = _get(SZSE_REPORT, {"SHOWTYPE": "xlsx", "CATALOGID": catalog, "TABKEY": tab}, SZSE_REFERER)
     with catch_warnings():
         filterwarnings("ignore", message="Workbook contains no default style")
         return pd.read_excel(BytesIO(reply.content), dtype=str, keep_default_na=False)
@@ -82,8 +74,7 @@ def _szse_xlsx(catalog: str, tab: str, *, fund: bool = False):
 
 def exchange_quant_sse_risk(trade_date: str) -> dict:
     """取得上交所主板完整风险警示与退市整理列表。"""
-    return {key: _sse_query("PL_SSGSXX_FXJSBGPLB", {"domesticIndicator": indicator, "productType": "0"},
-                            paged=True, trade_date=trade_date)
+    return {key: _sse_query("PL_SSGSXX_FXJSBGPLB", {"domesticIndicator": indicator, "productType": "0"}, trade_date)
             for key, indicator in (("risk", "S"), ("retirement", "P"))}
 
 
@@ -109,15 +100,10 @@ def exchange_quant_szse_risk(trade_date: str) -> dict:
     return result
 
 
-def exchange_quant_sse_halts(trade_date: str, asset_type: str) -> list:
-    """获取日期区间与研究日相交的上交所停复牌记录。"""
+def exchange_quant_sse_halts(trade_date: str) -> list:
+    """获取日期区间与研究日相交的沪市股票停复牌记录。"""
     day = trade_date.replace("-", "")
-    if asset_type == "ETF":
-        return _sse_query("SSE_PL_JYTS_TFPXX_JJ", {"startDate": day, "endDate": day,
-                          "order": "startStopDate|desc,secCode|asc"}, path="/sseQuery/commonSoaQuery.do",
-                          paged=True, trade_date=trade_date)
-    return _sse_query("GW_PL_JYTS_TFPXX", {"startStopDate": day, "endStopDate": day}, paged=True,
-                      trade_date=trade_date)
+    return _sse_query("GW_PL_JYTS_TFPXX", {"startStopDate": day, "endStopDate": day}, trade_date)
 
 
 def exchange_quant_szse_halts(trade_date: str) -> list:
@@ -143,40 +129,11 @@ def exchange_quant_szse_close(symbol: str) -> dict:
             "closeVolume": bars[0][5] if len(bars) == 1 else None}
 
 
-def exchange_quant_sse_etfs(trade_date: str) -> list:
-    """获取上交所公示的股票 ETF 分类、标的指数和上市日期。"""
-    rows = _sse_query("COMMON_JJZWZ_JJLB_L", {"CATEGORY": "F110", "type": "inParams"},
-                      path="/commonQuery.do", referer=FUND_REFERER, paged=True, trade_date=trade_date)
-    if not rows:
-        raise ValueError("上交所股票 ETF 列表为空")
-    return rows
-
-
-def exchange_quant_szse_etfs(trade_date: str) -> list:
-    """通过深交所基金分类表和交易所拟合指数报表交叉核对。"""
-    meta = _szse_report("1945")[0]["metadata"]
-    if meta["catalogid"] != "1945" or meta["subname"].strip() != trade_date:
-        raise ValueError("深交所 ETF 报表日期不可核验")
-    products = _szse_xlsx("1945", "tab1")
-    if not {"证券代码", "拟合指数"}.issubset(products.columns) or len(products) != int(meta["recordcount"]):
-        raise ValueError("深交所 ETF 报表覆盖不可核验")
-    listed = _szse_xlsx("1000_lf", "tab1", fund=True)
-    if not {"基金代码", "基金简称", "基金类别", "投资类别", "上市日期"}.issubset(listed.columns):
-        raise ValueError("深交所基金分类字段无效")
-    benchmark = dict(zip(products["证券代码"], products["拟合指数"]))
-    if len(benchmark) != len(products):
-        raise ValueError("深交所 ETF 报表包含重复代码")
-    return [{**row, "拟合指数": benchmark.get(row["基金代码"], "")}
-            for row in listed.to_dict("records")
-            if row["基金类别"].strip() == "ETF" and row["投资类别"].strip() == "股票基金"]
-
-
 EXCHANGE_QUANT_FUNCTIONS = {
     function.__name__: function for function in (
         exchange_quant_sse_risk, exchange_quant_szse_risk,
         exchange_quant_sse_halts, exchange_quant_szse_halts,
         exchange_quant_szse_close,
-        exchange_quant_sse_etfs, exchange_quant_szse_etfs,
     )
 }
 
@@ -185,13 +142,11 @@ class ExchangeQuantUniverseProvider:
     """复用交易所股票清单 API 与现有来源进程和配额。"""
 
     def __init__(self, timeout_seconds: int, *, executor: Any = None) -> None:
-        self.executor = executor or SourceExecutor.configured(timeout_seconds, lane="reference")
+        self.executor = executor or SourceExecutor.configured(timeout_seconds, lane="reference", business="quant")
 
-    def _fetch(self, function: str, market: str, params: dict, *, fund: bool = False):
+    def _fetch(self, function: str, market: str, params: dict):
         group = "sse" if market == "SH" else "szse"
         domains = ("query.sse.com.cn",) if market == "SH" else ("www.szse.cn",)
-        if market == "SZ" and fund:
-            domains = (*domains, "fund.szse.cn")
         frame = self.executor.call(SourceCall(function, group, params, 60, domains))
         return frame.to_dict("records") if hasattr(frame, "to_dict") else frame
 
@@ -207,17 +162,11 @@ class ExchangeQuantUniverseProvider:
             return self._fetch("exchange_quant_sse_risk", market, {"trade_date": trade_date})
         return self._fetch("exchange_quant_szse_risk", market, {"trade_date": trade_date})
 
-    def halts(self, market: str, trade_date: str, asset_type: str) -> list:
+    def halts(self, market: str, trade_date: str) -> list:
         """获取停复牌列表或公告。"""
         if market == "SH":
-            return self._fetch("exchange_quant_sse_halts", market, {"trade_date": trade_date, "asset_type": asset_type})
+            return self._fetch("exchange_quant_sse_halts", market, {"trade_date": trade_date})
         return self._fetch("exchange_quant_szse_halts", market, {"trade_date": trade_date})
-
-    def etfs(self, market: str, trade_date: str) -> list:
-        """读取公开基金资料提供的产品类别与标的指数。"""
-        if market == "SH":
-            return self._fetch("exchange_quant_sse_etfs", market, {"trade_date": trade_date})
-        return self._fetch("exchange_quant_szse_etfs", market, {"trade_date": trade_date}, fund=True)
 
     def close(self, symbol: str) -> dict:
         """取得单标的的官方收盘成交证据。"""

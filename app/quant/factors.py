@@ -6,12 +6,22 @@ import math
 import statistics
 import hashlib
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from datetime import date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.quant.history import validate_symbol
+from app.quant.universe import STOCK_GROUP
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-FACTOR_VERSION = "1.2.0"
+FACTOR_VERSION = "2.0.0"
+_MAX_CONFIRMATION_BARS = 121
+_MACD = "macd_confirmation"
+_KDJ = "kdj_confirmation"
+_VOLUME = "volume_confirmation"
+_TURNOVER = "turnover_confirmation"
+_CONFIRMATIONS = (_MACD, _KDJ, _VOLUME, _TURNOVER)
 
 
 def _time(value: str) -> datetime:
@@ -33,24 +43,27 @@ def _number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _series(rows: list[dict[str, Any]], cutoff: datetime) -> list[dict[str, Any]]:
-    """仅使用截止时刻前可见记录；每日只能有一个已完成收盘值。"""
+def _series(rows: list[dict[str, Any]], trading_close: datetime, cutoff: datetime) -> list[dict[str, Any]]:
+    """仅使用研究日及之前、截止时刻前可见的收盘值。"""
     result: dict[date, dict[str, Any]] = {}
     for row in rows:
         value = str(row.get("time", row.get("date", "")))
         if len(value) != 10:
             raise ValueError("仅支持完整日线，不支持盘中行情")
         stamp = _time(value)
+        if stamp > trading_close:
+            continue
         if not isinstance(row.get("availableAt"), str) or len(row["availableAt"]) <= 10:
             raise ValueError("缺少行情可见时间")
         available = _time(str(row["availableAt"]))
-        if stamp > cutoff or available > cutoff:
+        if available > cutoff:
             continue
         if available < stamp:
             raise ValueError("行情可见时间早于行情时间")
         close = _number(row.get("close"))
         amount = _number(row.get("amount"))
         volume = _number(row.get("volume"))
+        turnover = _number(row.get("turnover"))
         if close is None or close <= 0 or (amount is not None and amount < 0) or (volume is not None and volume < 0):
             raise ValueError("行情价格或成交额无效")
         previous = result.get(stamp.date())
@@ -59,6 +72,7 @@ def _series(rows: list[dict[str, Any]], cutoff: datetime) -> list[dict[str, Any]
         if previous is None or stamp > previous["time"]:
             result[stamp.date()] = {
                 "time": stamp, "close": close, "amount": amount, "volume": volume,
+                "turnover": turnover if turnover is not None and turnover >= 0 else None,
                 **{field: _number(row.get(field)) for field in ("open", "high", "low")},
             }
     return [result[day] for day in sorted(result)]
@@ -102,8 +116,64 @@ def _yang_zhang(rows: list[dict[str, Any]], window: int) -> float | None:
                      + (1 - weight) * statistics.fmean(range_variance))
 
 
-def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], cutoff: datetime) -> dict[str, Any]:
-    if not rows or rows[-1]["time"].date() != cutoff.date():
+def _ema(values: list[float], period: int) -> list[float]:
+    result = [statistics.fmean(values[:period])]
+    alpha = 2 / (period + 1)
+    for value in values[period:]:
+        result.append(result[-1] + alpha * (value - result[-1]))
+    return result
+
+
+def _confirmation(value: float | None, **diagnostics: float | None) -> dict[str, Any]:
+    return {**_factor(value), "diagnostics": {key: val for key, val in diagnostics.items() if val is not None}}
+
+
+def _macd(prices: list[float]) -> dict[str, Any]:
+    if len(prices) < 61:
+        return _confirmation(None)
+    fast, slow = _ema(prices, 12), _ema(prices, 26)
+    # 快、慢 EMA 的首个计算日期不同，DIF 从慢 EMA 首日开始。
+    differences = [left - right for left, right in zip(fast[26 - 12:], slow)]
+    dif, dea = differences[-1], _ema(differences, 9)[-1]
+    return _confirmation(min(dif, dif - dea) / prices[-1], dif=dif, dea=dea)
+
+
+def _kdj(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(rows) < 9 or any(row["low"] is None or row["high"] is None
+                            or not 0 < row["low"] <= row["close"] <= row["high"] for row in rows):
+        return _confirmation(None)
+    k = d = 50.0
+    for end in range(9, len(rows) + 1):
+        window = rows[end - 9:end]
+        high = max(row["high"] for row in window)
+        low = min(row["low"] for row in window)
+        rsv = 50.0 if high == low else 100 * ((window[-1]["close"] - low) / (high - low))
+        k = (2 * k + rsv) / 3
+        d = (2 * d + k) / 3
+    return _confirmation(min(k - d, 80 - k), k=k, d=d, j=3 * k - 2 * d)
+
+
+def _activity_ratio(rows: list[dict[str, Any]], field: str, minimum: int,
+                    aggregate: Callable[[list[float]], float]) -> float | None:
+    current = rows[-1][field]
+    if current is None:
+        return None
+    previous = [row[field] for row in rows[-21:-1] if row[field] is not None]
+    if len(previous) < minimum:
+        return None
+    baseline = aggregate(previous)
+    if not math.isfinite(baseline) or baseline <= 0:
+        return None
+    ratio = current / baseline
+    return ratio if math.isfinite(ratio) else None
+
+
+def _activity_signal(ratio: float | None, direction: int) -> float | None:
+    return None if ratio is None else direction * math.log(min(max(ratio, 1), 3))
+
+
+def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], as_of: date) -> dict[str, Any]:
+    if not rows or rows[-1]["time"].date() != as_of:
         return {}
     prices = [row["close"] for row in rows]
     by_day = {row["time"].date(): row["close"] for row in benchmark}
@@ -131,14 +201,31 @@ def _compute(rows: list[dict[str, Any]], benchmark: list[dict[str, Any]], cutoff
     volumes = [row["volume"] for row in rows[-20:]]
     factors["zero_volume_days_20d"] = _factor(float(sum(value == 0 for value in volumes))
                                              if len(volumes) == 20 and all(value is not None for value in volumes) else None)
+    factors[_MACD] = _macd(prices[-_MAX_CONFIRMATION_BARS:])
+    factors[_KDJ] = _kdj(rows[-_MAX_CONFIRMATION_BARS:])
+    direction = ((prices[-1] > prices[-2]) - (prices[-1] < prices[-2])) if len(prices) > 1 else 0
+    volume_ratio = _activity_ratio(rows, "volume", 20, statistics.fmean)
+    turnover_ratio = _activity_ratio(rows, "turnover", 15, statistics.median)
+    factors[_VOLUME] = _confirmation(_activity_signal(volume_ratio, direction), volumeRatio=volume_ratio)
+    factors[_TURNOVER] = _confirmation(_activity_signal(turnover_ratio, direction),
+                                       turnoverRate=rows[-1]["turnover"], turnoverRatio=turnover_ratio)
     return factors
 
 
-STRATEGIES = {
-    "short": (("return_5d", .30, True), ("relative_20d", .25, True), ("amount_20d", .25, True), ("volatility_20d", .20, False)),
-    "medium": (("relative_20d", .25, True), ("relative_60d", .25, True), ("trend_60d", .20, True), ("volatility_60d", .15, False), ("amount_20d", .15, True)),
-    "long": (("relative_120d", .30, True), ("trend_120d", .25, True), ("volatility_60d", .25, False), ("amount_20d", .20, True)),
+_CORE_SCORES = {
+    "short": (("return_5d", .20, True), ("relative_20d", .20, True),
+              ("amount_20d", .15, True), ("volatility_20d", .15, False)),
+    "medium": (("relative_20d", .18, True), ("relative_60d", .20, True), ("trend_60d", .14, True),
+               ("volatility_60d", .12, False), ("amount_20d", .08, True)),
+    "long": (("relative_120d", .25, True), ("trend_120d", .20, True),
+             ("volatility_60d", .20, False), ("amount_20d", .10, True)),
 }
+_CONFIRMATION_SCORES = {
+    "short": ((_MACD, .10, True), (_KDJ, .07, True), (_VOLUME, .07, True), (_TURNOVER, .06, True)),
+    "medium": ((_MACD, .14, True), (_KDJ, .04, True), (_VOLUME, .06, True), (_TURNOVER, .04, True)),
+    "long": ((_MACD, .15, True), (_KDJ, .02, True), (_VOLUME, .05, True), (_TURNOVER, .03, True)),
+}
+STRATEGIES = {name: specs + _CONFIRMATION_SCORES[name] for name, specs in _CORE_SCORES.items()}
 
 
 def definitions() -> list[dict[str, Any]]:
@@ -146,7 +233,7 @@ def definitions() -> list[dict[str, Any]]:
     result = []
     def add(name: str, formula: str, window: int) -> None:
         result.append({"name": name, "formula": formula, "window": window,
-                       "assetTypes": ["STOCK", "ETF"], "version": FACTOR_VERSION})
+                       "assetTypes": ["STOCK"], "version": FACTOR_VERSION})
     for n in (5, 20, 60, 120):
         add(f"return_{n}d", "close[t]/close[t-n]-1", n)
         add(f"ma_{n}d", "mean(close[t-n+1:t])", n)
@@ -159,6 +246,10 @@ def definitions() -> list[dict[str, Any]]:
     add("amount_20d", "mean(amount[t-19:t])", 20)
     add("zero_amount_days_20d", "count(amount[t-19:t]==0)", 20)
     add("zero_volume_days_20d", "count(volume[t-19:t]==0)", 20)
+    add(_MACD, "min(DIF,DIF-DEA)/close, MACD(12,26,9)", 61)
+    add(_KDJ, "min(K-D,80-K), KDJ(9,3,3)", 9)
+    add(_VOLUME, "sign(close[t]-close[t-1])*ln(clamp(volume[t]/mean(volume[t-20:t-1]),1,3))", 21)
+    add(_TURNOVER, "sign(close[t]-close[t-1])*ln(clamp(turnover[t]/median(turnover[t-20:t-1]),1,3))", 21)
     return result
 
 
@@ -166,8 +257,13 @@ def _value(factors: dict[str, Any], name: str) -> float | None:
     return factors.get(name, {}).get("value")
 
 
+def missing_required_factors(strategy: str, factors: dict[str, Any]) -> list[str]:
+    """保留原策略的所需因子，确认因子的缺失只影响打分。"""
+    return [name for name, _, _ in _CORE_SCORES[strategy] if _value(factors, name) is None]
+
+
 def _eligible(name: str, factors: dict[str, Any]) -> bool:
-    if any(_value(factors, item[0]) is None for item in STRATEGIES[name]):
+    if missing_required_factors(name, factors):
         return False
     trend = _value(factors, f"trend_{ {'short': 20, 'medium': 60, 'long': 120}[name] }d")
     if trend is None or trend <= 0:
@@ -207,7 +303,10 @@ def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverifi
     benchmark_rows = request.get("benchmarks", [])
     if not isinstance(benchmark_rows, list) or not isinstance(request.get("items"), list) or not request["items"]:
         raise ValueError("证券池或基准格式无效")
-    benchmarks = {entry["symbol"]: _continuous(_series(entry["bars"], cutoff), calendar) if entry.get("qualityVerified") is True else [] for entry in benchmark_rows}
+    benchmarks = {
+        entry["symbol"]: _continuous(_series(entry["bars"], trading_close, cutoff), calendar)
+        if entry.get("qualityVerified") is True else [] for entry in benchmark_rows
+    }
     if len(benchmarks) != len(benchmark_rows):
         raise ValueError("基准重复")
     output = []
@@ -218,15 +317,13 @@ def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverifi
             raise ValueError("证券重复")
         seen.add(key)
         kind, symbol = key
-        if kind not in {"STOCK", "ETF"} or not isinstance(item.get("group"), str) or not item["group"].strip() or not isinstance(symbol, str):
-            raise ValueError("资产类型、证券或可比组无效")
-        if kind == "STOCK" and not (len(symbol) == 6 and symbol.isdigit() and symbol.startswith(("600", "601", "603", "605", "000", "001", "002", "003"))):
-            raise ValueError("股票不属于受支持的沪深主板")
-        if kind == "ETF" and not (len(symbol) == 6 and symbol.isdigit() and symbol.startswith(("5", "1"))):
-            raise ValueError("ETF 代码无效")
+        if kind != "STOCK" or item.get("group") != STOCK_GROUP:
+            raise ValueError("因子计算仅支持沪深主板股票")
+        validate_symbol(kind, symbol)
         verified = item.get("qualityVerified") is True and item.get("universeVerified") is True and item.get("securityEligible") is True
-        bars = _continuous(_series(item.get("bars", []), cutoff), calendar)
-        factors = _compute(bars, benchmarks.get(item.get("benchmark"), []), cutoff) if verified or describe_unverified else {}
+        bars = _continuous(_series(item.get("bars", []), trading_close, cutoff), calendar)
+        factors = (_compute(bars, benchmarks.get(item.get("benchmark"), []), trading_close.date())
+                   if verified or describe_unverified else {})
         output.append({"symbol": symbol, "assetType": kind, "group": item["group"], "factors": factors,
                        "scores": {}, "quality": "CALLER_ASSERTED" if verified else "UNVERIFIED"})
     if ranked:
@@ -243,11 +340,15 @@ def score_groups(output: list[dict[str, Any]]) -> None:
     eligible = {}
     for index, item in enumerate(output):
         for name, specs in STRATEGIES.items():
-            eligible[index, name] = item["quality"] != "UNVERIFIED" and _eligible(name, item["factors"])
+            eligible[index, name] = (item["quality"] != "UNVERIFIED"
+                                     and item.get("coverageByStrategy", {}).get(name, "AVAILABLE") == "AVAILABLE"
+                                     and _eligible(name, item["factors"]))
             if eligible[index, name]:
                 for factor_name, _, _ in specs:
-                    key = (item["assetType"], item["group"], name, factor_name)
-                    pools.setdefault(key, []).append(_value(item["factors"], factor_name))
+                    value = _value(item["factors"], factor_name)
+                    if value is not None:
+                        key = (item["assetType"], item["group"], name, factor_name)
+                        pools.setdefault(key, []).append(value)
     for pool in pools.values():
         pool.sort()
     for index, item in enumerate(output):
@@ -256,14 +357,20 @@ def score_groups(output: list[dict[str, Any]]) -> None:
             score = {"eligible": is_eligible, "score": None, "rank": None, "components": [], "reason": None if is_eligible else "条件不满足或必需因子不可用"}
             if is_eligible:
                 for factor_name, weight, higher in specs:
-                    value = _value(item["factors"], factor_name)
-                    pool = pools[item["assetType"], item["group"], name, factor_name]
-                    below = bisect_left(pool, value)
-                    equal = bisect_right(pool, value) - below
-                    percentile = (below + (equal + 1) / 2) / len(pool)
-                    if not higher:
-                        percentile = 1 + 1 / len(pool) - percentile
-                    score["components"].append({"factor": factor_name, "value": value, "percentile": percentile, "weight": weight})
+                    factor = item["factors"].get(factor_name, {})
+                    value = factor.get("value")
+                    percentile = .5
+                    if value is not None:
+                        pool = pools[item["assetType"], item["group"], name, factor_name]
+                        below = bisect_left(pool, value)
+                        equal = bisect_right(pool, value) - below
+                        position = below + (equal + 1) / 2
+                        percentile = (position if higher else len(pool) + 1 - position) / len(pool)
+                    component = {"factor": factor_name, "value": value, "percentile": percentile, "weight": weight}
+                    if factor_name in _CONFIRMATIONS:
+                        component.update(contribution=percentile * weight, missing=value is None,
+                                         diagnostics=factor.get("diagnostics", {}))
+                    score["components"].append(component)
                 score["score"] = sum(c["percentile"] * c["weight"] for c in score["components"])
             item["scores"][name] = score
     ranked_scores: dict[tuple[str, str, str], list[float]] = {}
