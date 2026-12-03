@@ -570,8 +570,8 @@ class MySQLStore:
                 queued += " AND (retry_not_before IS NULL OR retry_not_before<=UTC_TIMESTAMP(6))"
                 running += f""" AND (NOT {MARKET_COLLECTION} OR
                     TIMESTAMPADD(SECOND,{EXPIRED_RETRY_DELAY},lease_until)<=UTC_TIMESTAMP(6))"""
-            cursor.execute(f"""SELECT job_id, kind, owner_id, parameters, started_time, run_input, status,
-                       retry_count, {MARKET_COLLECTION} AS market_collection FROM quant_analysis_job
+            # 先锁定任务编号，避免大型冻结输入占用排序缓冲区。
+            cursor.execute(f"""SELECT job_id FROM quant_analysis_job
                 WHERE (({queued}) OR ({running} AND lease_until<=UTC_TIMESTAMP(6)))
                   AND {job_type}
                 ORDER BY CASE
@@ -580,9 +580,13 @@ class MySQLStore:
                     WHEN kind='COLLECT' AND JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.mode'))='FILL_GAPS'
                          AND JSON_EXTRACT(parameters,'$.startDate') IS NOT NULL THEN 2
                     ELSE 1 END, create_time, job_id LIMIT 1 FOR UPDATE SKIP LOCKED""", args)
-            row = cursor.fetchone()
-            if row is None:
+            candidate = cursor.fetchone()
+            if candidate is None:
                 return None
+            cursor.execute(f"""SELECT job_id,kind,owner_id,parameters,started_time,run_input,status,
+                       retry_count,{MARKET_COLLECTION} AS market_collection
+                FROM quant_analysis_job WHERE job_id=%s FOR UPDATE""", (candidate["job_id"],))
+            row = cursor.fetchone()
             retry_count = row["retry_count"]
             recovered = row["market_collection"] and row["status"] == "RUNNING"
             if recovered:
