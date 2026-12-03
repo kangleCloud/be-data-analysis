@@ -11,7 +11,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutErr
 
 from app.calendar.service import CalendarService
 from app.quant.history import SHANGHAI
-from app.quant.insights import DeepSeekInsights, InsightError, saved_evidence
+from app.quant.insights import DeepSeekInsights, InsightError, prepare_insight
 from app.quant.pool import Instrument
 from app.quant.requests import parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
@@ -184,8 +184,19 @@ class QuantWorker:
             source = self.store.get(owner, parameters["resultJobId"])
             if source is None:
                 raise InsightError("指定的量化任务不存在")
-            evidence = saved_evidence(self.store, owner, source, parameters.get("symbol"))
-            result = self.insight.analyze(source, evidence)
+            symbol = parameters.get("symbol")
+            inputs = prepare_insight(self.store, owner, source, symbol, parameters.get("strategy"))
+            result = self.insight.analyze(source, inputs.evidence)
+            if symbol is not None:
+                result["symbol"] = symbol
+            if inputs.strategy is not None:
+                result["strategy"] = inputs.strategy.value
+            if inputs.trade_plan is not None:
+                result["tradePlan"] = inputs.trade_plan
+                referenced = {item["id"] for item in result["references"]}
+                plan_ids = {key for plan in inputs.trade_plan.values() for key in plan["evidenceIds"]}
+                result["references"].extend(item for item in inputs.evidence
+                                            if item["id"] in plan_ids and item["id"] not in referenced)
             quality, rows = "LIMITED", {}
         return quality, result, rows, followup
 

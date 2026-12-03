@@ -128,10 +128,12 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 | `COLLECT` | `{dataType:"FUNDAMENTALS",assetType:"STOCK",symbol}` | 单股基本面补采。完成摘要返回 `dataType,symbol,checkedAt,sourceStatus,reportCount,announcementCount`。 |
 | `RESEARCH` | `{asOf,strategy?,assetType?,group?}` | 对该日冻结的自动证券池生成隔夜候选。范围为 `STOCK/MAIN`，可省略。 |
 | `BACKTEST` | `{assetType,group,strategy,sampleIn,validation,sampleOut,costs,sourceJobId 或 symbols}` | 时间段各传 `{startDate,endDate}`，成本传佣金、最低佣金、卖出税费和滑点。选择本人或公开的归档研究任务，或传入自选的证券代码。归档证券池必须在样本内首日开盘前可见。回测使用 `STOCK/MAIN` 和 `sh000300` 基准，首领任务时固定范围。 |
-| `AI_ANALYSIS` | `{resultJobId,symbol?}` | 解读本人或公开系统结果。单标的解读仅用于选股研究。 |
+| `AI_ANALYSIS` | `{resultJobId,symbol?,strategy?}` | 解读本人或公开系统结果。个股解读使用选股研究，可指定原批次包含的 `short`、`medium` 或 `long`。省略策略时仅在原批次明确单策略时沿用它，否则用综合视角。 |
 
 `RESEARCH` 结果直接给出 `universeCount`（研究池标的）、`verifiedCount`（通过资格核验）、`insufficientDataCount`（数据不足）和 `eligibleCount`（入选），`strategyCounts` 分别记录各策略的 `candidateCount` 与 `eligibleCount`。候选分页的 `total` 覆盖所选策略的全部结果，不随单页截断；`reasons` 区分「无合格候选」与「覆盖不足」。历史批次沿用归档的证券池和数据版本查询或重放。
 
 `RESEARCH` 和 `BACKTEST` 另接受单独的 `{replayJobId}`。原任务必须是可见的同类完成任务。Python 只用归档的研究池、参数、时刻、计算版本和原始修订 ID，重算后校验相同 `dataVersion`。原始数据到期、缺少证据、归档策略版本不支持时返回任务失败原因。新结果记录 `replayedFromJobId`。
 
 后台执行通过 MySQL 租约领取，失去租约的执行者无法提交结果，宕机后由新租约恢复。DeepSeek Key 设置在 Python 私有配置，模型输入是固定字段的已保存证据和缺口。返回证据编号必须出自相同请求，AI 失败不会影响原结果或候选排名。
+
+新个股解读返回 `symbol`、明确时的 `strategy`，以及 Python 从原批次冻结的股票、基准和日历证据计算的 `tradePlan`。明确策略包含主策略和独立的 5–20 个交易日波段观察，综合视角只返回波段观察。主策略未入选或价位关系无效时等待，证据不足时不生成价位。可用观察位以研究日原价显示，并附触发和失效条件。财报解读取研究原截止时间的历史财报，工作台独立展示的最近归档财报不参与。

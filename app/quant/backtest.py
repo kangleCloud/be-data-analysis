@@ -14,6 +14,7 @@ from akquant import OrderSide, Strategy, TimeInForce
 from akquant.backtest.fill_mode import NextOpen
 
 from app.quant.history import MAIN_BOARD
+from app.quant.strategy import ResearchStrategy
 from app.quant.universe import STOCK_GROUP
 
 BACKTEST_VERSION = "akquant-0.4.7-v1"
@@ -23,7 +24,8 @@ _MAX_POSITIONS = 2
 _MAX_WEIGHT = .45
 _LOT_SIZE = 100
 _CLOCK_SYMBOL = "QUANT_SESSION_CLOCK"
-_PERIODS = {"short": (1, 5, 0.05), "medium": (6, 60, 0.08), "long": (61, 250, 0.12)}
+_STOPS = {ResearchStrategy.SHORT: 0.05, ResearchStrategy.MEDIUM: 0.08, ResearchStrategy.LONG: 0.12}
+_PERIODS = {item.value: (item.min_days, item.max_days, _STOPS[item]) for item in ResearchStrategy}
 
 
 class _Invalid(ValueError):

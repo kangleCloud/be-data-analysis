@@ -31,7 +31,7 @@ class FundamentalStore:
             row = cursor.fetchone()
         return (row["as_of"], row["signal_at"]) if row and row["as_of"] and row["signal_at"] else None
 
-    def view(self, symbol: str, as_of: str, signal_at: str) -> dict:
+    def view(self, symbol: str, as_of: str, signal_at: str, *, include_latest: bool = True) -> dict:
         """按原任务信号截止读取可见版本，空证据返回可展示的空值。"""
         cutoff = datetime.fromisoformat(signal_at).astimezone(SHANGHAI)
         oldest = recent_periods(date.fromisoformat(as_of))[-4]
@@ -61,7 +61,7 @@ class FundamentalStore:
         result = {"symbol": symbol, "signalAt": signal_at, "report": report,
                   "announcementStatus": "AVAILABLE" if complete else "UNAVAILABLE",
                   "announcements": [notice for notice, _ in notices], "risks": notice_risks(notices)}
-        if report is None:
+        if report is None and include_latest:
             now = datetime.now(SHANGHAI)
             latest = self._report_at(symbol, now.date().isoformat(), now, disclosed)
             if latest is not None:

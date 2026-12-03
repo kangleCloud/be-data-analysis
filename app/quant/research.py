@@ -18,13 +18,14 @@ from app.quant.pool import Instrument
 from app.quant.requests import PHASES, STRATEGIES
 from app.quant.security_names import snapshot_security_names
 from app.quant.store import PinnedSeries, digest, three_year_boundary, universe_key
+from app.quant.strategy import ResearchStrategy
 from app.quant.universe import UniverseSnapshot
 from app.runtime.source_execution import SourceBusyError, completed, source_batch
 
 LOGGER = logging.getLogger(__name__)
-WINDOW = 121
+WINDOW = ResearchStrategy.LONG.required_bars
 COVERAGE_VERSION = "1.1.0"
-STRATEGY_BARS = {"short": 21, "medium": 61, "long": WINDOW}
+STRATEGY_BARS = {item.value: item.required_bars for item in ResearchStrategy}
 COST_VERSION = "explicit-fees-v1"
 MINUTE = "MINUTE"
 TRADES = "TRADES"

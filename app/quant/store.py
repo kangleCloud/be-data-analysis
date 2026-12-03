@@ -1012,24 +1012,76 @@ class MySQLStore:
                 ids.update(item["revisionIds"])
         return sorted(ids)
 
+    def research_insight_rows(self, owner: str, job_id: str, symbol: str) -> dict[str, list[dict]]:
+        """一次读出指定股票的候选、因子与覆盖归档。"""
+        result: dict[str, list[dict]] = {"candidates": [], "factors": [], "coverage": []}
+        with self.cursor() as cursor:
+            cursor.execute("""SELECT r.section,r.body,r.security_name FROM quant_analysis_row AS r
+                JOIN quant_analysis_job AS j ON j.job_id=r.job_id
+                WHERE r.job_id=%s AND j.owner_id IN (%s,'SYSTEM') AND j.kind='RESEARCH' AND j.status='SUCCEEDED'
+                    AND ((r.section='factors' AND r.symbol_key=%s)
+                        OR (r.section IN ('candidates','coverage') AND r.body->>'$.symbol'=%s))
+                ORDER BY r.row_index""", (job_id, owner, symbol, symbol))
+            for row in cursor:
+                result[row["section"]].append(self._named_body(row))
+        return result
+
+    def frozen_insight_series(self, owner: str, job_id: str, symbol: str, benchmark: str,
+                              start: str, end: str, visible: datetime) -> PinnedSeries:
+        """只展开已冻结的个股、对应基准与日历证据正文。"""
+        scopes = (("DAILY", "STOCK", symbol, start), ("STATUS", "STOCK", symbol, start),
+                  ("QFQ", "STOCK", symbol, None), ("DAILY", "INDEX", benchmark, start),
+                  ("CALENDAR", "MARKET", "", start))
+        cutoff = utc(visible)
+        with self.cursor() as cursor:
+            possible: set[int] = set()
+            for series, asset, code, earliest in scopes:
+                predicate = " AND trade_date>=%s" if earliest is not None else ""
+                args = (series, asset, code, end, cutoff)
+                cursor.execute(f"""SELECT id FROM quant_data_revision
+                    WHERE series=%s AND asset_type=%s AND symbol=%s AND trade_date<=%s AND available_time<=%s
+                    {predicate}""", (*args, earliest) if earliest is not None else args)
+                possible.update(row["id"] for row in cursor)
+            frozen_ids, last = set(), -1
+            while possible:
+                cursor.execute("""SELECT r.row_index,r.body FROM quant_analysis_row AS r
+                    JOIN quant_analysis_job AS j ON j.job_id=r.job_id
+                    WHERE r.job_id=%s AND j.owner_id IN (%s,'SYSTEM') AND j.kind='RESEARCH'
+                        AND j.status='SUCCEEDED' AND r.section='evidence' AND r.row_index>%s
+                    ORDER BY r.row_index LIMIT 40""", (job_id, owner, last))
+                page = cursor.fetchall()
+                if not page:
+                    break
+                for row in page:
+                    matching = possible.intersection(json.loads(row["body"])["revisionIds"])
+                    frozen_ids.update(matching)
+                    possible.difference_update(matching)
+                last = page[-1]["row_index"]
+            pinned, _ = self._load_pinned(cursor, sorted(frozen_ids))
+        return pinned
+
     def pinned(self, revision_ids: list[int]) -> PinnedSeries:
         """读取归档指定的不可变版本，永远不以新版本填补缺失。"""
-        indexed = {}
-        found = set()
         with self.cursor() as cursor:
-            for offset in range(0, len(revision_ids), 500):
-                values = revision_ids[offset:offset + 500]
-                placeholders = ",".join(["%s"] * len(values))
-                cursor.execute(f"""SELECT item.*,payload.body FROM quant_data_revision item
-                    JOIN quant_data_payload payload ON payload.content_hash=item.content_hash
-                    WHERE item.id IN ({placeholders})""", values)
-                for row in cursor.fetchall():
-                    key = (row["series"], row["asset_type"], row["symbol"])
-                    indexed.setdefault(key, []).append(self._revision(row))
-                    found.add(row["id"])
+            pinned, found = self._load_pinned(cursor, revision_ids)
         if found != set(revision_ids):
             raise ValueError("原始输入已到期，无法按原版本重放")
-        return PinnedSeries(indexed)
+        return pinned
+
+    def _load_pinned(self, cursor: Any, revision_ids: list[int]) -> tuple[PinnedSeries, set[int]]:
+        indexed = {}
+        found = set()
+        for offset in range(0, len(revision_ids), 500):
+            values = revision_ids[offset:offset + 500]
+            placeholders = ",".join(["%s"] * len(values))
+            cursor.execute(f"""SELECT item.*,payload.body FROM quant_data_revision item
+                JOIN quant_data_payload payload ON payload.content_hash=item.content_hash
+                WHERE item.id IN ({placeholders})""", values)
+            for row in cursor.fetchall():
+                key = (row["series"], row["asset_type"], row["symbol"])
+                indexed.setdefault(key, []).append(self._revision(row))
+                found.add(row["id"])
+        return PinnedSeries(indexed), found
 
     def missing_coverage(self, pairs: list[tuple[str, str]], calendar_days: list[str], *,
                          listing_dates: dict[tuple[str, str], str] | None = None,
