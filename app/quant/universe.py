@@ -7,7 +7,9 @@ from math import isfinite
 from typing import Any, Callable
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
+from app.quant.lease import LeaseLostError
 from app.quant.pool import Instrument
+from app.runtime.source_execution import SourceBusyError, SourceControlError
 
 LOGGER = logging.getLogger(__name__)
 STOCK_GROUP = "MAIN"
@@ -202,6 +204,8 @@ class DailyUniverse:
         try:
             return action()
         except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+            if isinstance(error, (LeaseLostError, SourceControlError)) and not isinstance(error, SourceBusyError):
+                raise
             LOGGER.warning("量化参考资料不可用 item=%s type=%s", issue, type(error).__name__)
             issues.append(issue)
             return None

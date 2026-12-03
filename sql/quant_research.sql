@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS quant_analysis_job (
     error VARCHAR(255) NULL COMMENT '任务失败原因',
     worker_token CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL COMMENT '当前领取者的任务租约令牌',
     lease_until DATETIME(6) NULL COMMENT '任务租约到期时间，以 UTC 保存',
+    retry_count TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '行情采集已安排的自动重试次数',
+    retry_not_before DATETIME(6) NULL COMMENT '行情采集下次允许领取时间，以 UTC 保存',
     started_time DATETIME(6) NULL COMMENT '任务首次领取时间，以 UTC 保存',
     finished_time DATETIME(6) NULL COMMENT '任务进入终态的时间，以 UTC 保存',
     create_time DATETIME(6) NOT NULL COMMENT '任务创建时间，以 UTC 保存',

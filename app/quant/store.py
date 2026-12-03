@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import hashlib
 import json
 import logging
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, TypeVar
 from uuid import uuid4
 
-from pymysql.err import OperationalError
+from pymysql.err import MySQLError, OperationalError
 
+from app.quant.connections import BusinessConnections
 from app.quant.history import (
     PRICE_FIELDS, SHANGHAI, SINA_SOURCE, TENCENT_SOURCE, StockDay,
     adjusted_rows, amount_conflict, fallback_eligibility, merge_stock_day,
 )
+from app.quant.lease import LEASE_SECONDS, RETRY_DELAYS, LeaseLostError
 from app.quant.security_names import (
     ARCHIVED, CURRENT, NAME_BATCH_SIZE, NAMED_SECTIONS, SecurityKey,
     security_key, security_name, snapshot_security_names,
@@ -32,6 +34,10 @@ JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality
                   create_time AS createdAt, update_time AS updatedAt, result, error,
                   CASE WHEN kind='RESEARCH' THEN JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.asOf')) END AS researchDate"""
 FUNDAMENTAL_JOB = "(kind='COLLECT' AND (parameters->>'$.dataType' <=> 'FUNDAMENTALS'))"
+MARKET_COLLECTION = "(kind='COLLECT' AND COALESCE(parameters->>'$.dataType','') IN ('DAILY','MINUTE','TRADES'))"
+EXPIRED_RETRY_DELAY = "CASE retry_count " + " ".join(
+    f"WHEN {count} THEN {delay}" for count, delay in enumerate(RETRY_DELAYS)
+) + " ELSE 0 END"
 # 旧量化 worker 仅领取普通排队或运行状态，单股基本面用独立的内部状态。
 FUND_QUEUE, FUND_RUN = "FUND_QUEUE", "FUND_RUN"
 PUBLIC_JOB_STATUS = {FUND_QUEUE: "QUEUED", FUND_RUN: "RUNNING"}
@@ -45,10 +51,6 @@ PRUNE_FACTOR = """(target.series NOT IN ('QFQ','HFQ') OR EXISTS (
 
 class ConflictError(ValueError):
     """同一申请标识对应不同内容。"""
-
-
-class LeaseLostError(RuntimeError):
-    """该任务已换领，结果不能提交。"""
 
 
 class MarketDataDeadlockError(RuntimeError):
@@ -112,31 +114,49 @@ class Revision:
 class MySQLStore:
     """研究服务的连接及事务边界。"""
 
-    def __init__(self, settings: Any, *, connect=None) -> None:
+    def __init__(self, settings: Any, *, connect=None, reuse_business_connections: bool = False) -> None:
         self.settings = settings
         self.connect = connect
+        self._business_connections = BusinessConnections(self._connect) if reuse_business_connections else None
+
+    def for_background_worker(self) -> MySQLStore:
+        """建立独立的量化执行和调度存储对象，共用数据库连接参数。"""
+        return MySQLStore(self.settings, connect=self.connect, reuse_business_connections=True)
+
+    def close(self) -> None:
+        """关闭后台连接池。"""
+        if self._business_connections is not None:
+            self._business_connections.close()
+
+    def _connect(self, *, heartbeat: bool = False):
+        if self.connect is not None:
+            return self.connect()
+        import pymysql
+        return pymysql.connect(host=self.settings.quant_mysql_host,
+            port=self.settings.quant_mysql_port, user=self.settings.quant_mysql_user,
+            password=self.settings.quant_mysql_password.get_secret_value(),
+            database=self.settings.quant_mysql_database, charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor,
+            connect_timeout=2 if heartbeat else 5, read_timeout=2 if heartbeat else 15, write_timeout=2 if heartbeat else 15)
 
     @contextmanager
-    def cursor(self):
-        """每次操作持有独立连接并确保失败回滚。"""
-        if self.connect is None:
-            import pymysql
-            connection = pymysql.connect(host=self.settings.quant_mysql_host,
-                port=self.settings.quant_mysql_port, user=self.settings.quant_mysql_user,
-                password=self.settings.quant_mysql_password.get_secret_value(),
-                database=self.settings.quant_mysql_database, charset="utf8mb4",
-                cursorclass=pymysql.cursors.DictCursor, connect_timeout=5, read_timeout=15, write_timeout=15)
+    def cursor(self, *, heartbeat: bool = False, reuse: bool = True):
+        """在原有事务边界内复用业务连接，采集续租单独连接。"""
+        if self._business_connections is not None and reuse and not heartbeat:
+            connection_scope = self._business_connections.borrow()
         else:
-            connection = self.connect()
-        try:
-            with connection.cursor() as cursor:
-                yield cursor
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+            connection_scope = closing(self._connect(heartbeat=heartbeat))
+        with connection_scope as connection:
+            try:
+                with connection.cursor() as cursor:
+                    yield cursor
+                connection.commit()
+            except Exception:
+                try:
+                    connection.rollback()
+                except MySQLError:
+                    # 连接断开时保留最早的异常，供采集判断能否重试。
+                    pass
+                raise
 
     @staticmethod
     def _job(row: dict | None) -> dict | None:
@@ -541,15 +561,18 @@ class MySQLStore:
                     AND status IN ('QUEUED','RUNNING') LIMIT 1""")
                 if cursor.fetchone() is not None:
                     return None
-            if fundamentals:
                 # 未终结的旧基本面任务可由专用 worker 首次换领到独立状态。
                 queued, running = "status IN ('QUEUED',%s)", "status IN ('RUNNING',%s)"
                 job_type, args = FUNDAMENTAL_JOB, (FUND_QUEUE, FUND_RUN)
             else:
                 queued, running = "status='QUEUED'", "status='RUNNING'"
                 job_type, args = f"NOT {FUNDAMENTAL_JOB}", ()
-            cursor.execute(f"""SELECT job_id, kind, owner_id, parameters, started_time, run_input FROM quant_analysis_job
-                WHERE ({queued} OR ({running} AND lease_until < UTC_TIMESTAMP(6)))
+                queued += " AND (retry_not_before IS NULL OR retry_not_before<=UTC_TIMESTAMP(6))"
+                running += f""" AND (NOT {MARKET_COLLECTION} OR
+                    TIMESTAMPADD(SECOND,{EXPIRED_RETRY_DELAY},lease_until)<=UTC_TIMESTAMP(6))"""
+            cursor.execute(f"""SELECT job_id, kind, owner_id, parameters, started_time, run_input, status,
+                       retry_count, {MARKET_COLLECTION} AS market_collection FROM quant_analysis_job
+                WHERE (({queued}) OR ({running} AND lease_until<=UTC_TIMESTAMP(6)))
                   AND {job_type}
                 ORDER BY CASE
                     WHEN JSON_EXTRACT(parameters,'$.historyBackfill') IS NOT NULL THEN 2
@@ -560,23 +583,77 @@ class MySQLStore:
             row = cursor.fetchone()
             if row is None:
                 return None
+            retry_count = row["retry_count"]
+            recovered = row["market_collection"] and row["status"] == "RUNNING"
+            if recovered:
+                if retry_count >= len(RETRY_DELAYS):
+                    cursor.execute("""UPDATE quant_analysis_job SET status='FAILED', worker_token=NULL,
+                        lease_until=NULL,retry_not_before=NULL,error=%s,
+                        finished_time=UTC_TIMESTAMP(6),update_time=UTC_TIMESTAMP(6) WHERE job_id=%s""",
+                        (f"自动重试已用尽（{len(RETRY_DELAYS)} 次），最后一次执行的任务租约已到期", row["job_id"]))
+                    LOGGER.warning("量化采集重试耗尽 jobId=%s retryCount=%d reason=LEASE_EXPIRED",
+                                   row["job_id"], retry_count)
+                    return None
+                retry_count += 1
             token = str(uuid4())
             started = row["started_time"] or datetime.now(timezone.utc).replace(tzinfo=None)
+            lease_started = monotonic()
             cursor.execute("""UPDATE quant_analysis_job SET status=%s, worker_token=%s,
-                started_time=%s, lease_until=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 60 SECOND),
+                started_time=%s, lease_until=TIMESTAMPADD(SECOND,%s,UTC_TIMESTAMP(6)),
+                retry_count=%s,retry_not_before=NULL,
                 update_time=UTC_TIMESTAMP(6) WHERE job_id=%s""",
-                (FUND_RUN if fundamentals else "RUNNING", token, started, row["job_id"]))
+                (FUND_RUN if fundamentals else "RUNNING", token, started, LEASE_SECONDS, retry_count, row["job_id"]))
+            if recovered:
+                LOGGER.info("量化采集到期接管 jobId=%s retryCount=%d", row["job_id"], retry_count)
             return {**row, "parameters": json.loads(row["parameters"]), "worker_token": token,
                     "run_input": json.loads(row["run_input"]) if row["run_input"] else None,
-                    "started_time": started.replace(tzinfo=timezone.utc)}
+                    "started_time": started.replace(tzinfo=timezone.utc), "retry_count": retry_count,
+                    "lease_deadline": lease_started + LEASE_SECONDS}
 
     def renew(self, job: dict) -> bool:
         """只有有效租约的领取者可续期。"""
-        with self.cursor() as cursor:
+        with self.cursor(reuse=False) as cursor:
             return cursor.execute("""UPDATE quant_analysis_job
                 SET lease_until=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 60 SECOND)
                 WHERE job_id=%s AND worker_token=%s AND status IN ('RUNNING',%s) AND lease_until>=UTC_TIMESTAMP(6)""",
                 (job["job_id"], job["worker_token"], FUND_RUN)) == 1
+
+    def renew_collection(self, job: dict) -> bool:
+        """先锁定任务行，等待锁后再按数据库当前时间检查有效期。"""
+        with self.cursor(heartbeat=True) as cursor:
+            cursor.execute("SET SESSION innodb_lock_wait_timeout=1")
+            cursor.execute("SELECT job_id FROM quant_analysis_job WHERE job_id=%s FOR UPDATE", (job["job_id"],))
+            if cursor.fetchone() is None:
+                return False
+            return cursor.execute("""UPDATE quant_analysis_job
+                SET lease_until=TIMESTAMPADD(SECOND,%s,UTC_TIMESTAMP(6))
+                WHERE job_id=%s AND worker_token=%s AND status='RUNNING' AND lease_until>UTC_TIMESTAMP(6)""",
+                (LEASE_SECONDS, job["job_id"], job["worker_token"])) == 1
+
+    def retry_collection(self, job: dict, reason: str, *, minimum_delay: int = 0) -> tuple[int, datetime | None]:
+        """当前领取者重新排队或标记重试耗尽，两种结果都保留断点。"""
+        count = job["retry_count"]
+        exhausted = count >= len(RETRY_DELAYS)
+        if exhausted:
+            reason = f"自动重试已用尽（{len(RETRY_DELAYS)} 次），{reason}"
+        with self.cursor() as cursor:
+            self._lock_owner(cursor, job)
+            if check := job.get("lease_check"):
+                check()
+            changed = cursor.execute("""UPDATE quant_analysis_job SET status=%s,worker_token=NULL,lease_until=NULL,
+                retry_count=%s,retry_not_before=TIMESTAMPADD(SECOND,%s,UTC_TIMESTAMP(6)),error=%s,
+                finished_time=IF(%s,UTC_TIMESTAMP(6),NULL),update_time=UTC_TIMESTAMP(6)
+                WHERE job_id=%s AND worker_token=%s AND status='RUNNING' AND lease_until>UTC_TIMESTAMP(6)""",
+                ("FAILED" if exhausted else "QUEUED", count if exhausted else count + 1,
+                 None if exhausted else max(RETRY_DELAYS[count], minimum_delay), reason[:255],
+                 exhausted, job["job_id"], job["worker_token"]))
+            if changed != 1:
+                raise LeaseLostError("量化采集任务租约已失效")
+            if check:
+                check()
+            cursor.execute("SELECT retry_count,retry_not_before FROM quant_analysis_job WHERE job_id=%s", (job["job_id"],))
+            row = cursor.fetchone()
+            return row["retry_count"], row["retry_not_before"]
 
     def relinquish(self, job: dict) -> None:
         """有效领取者可将低优先级任务立即交回队列。"""
@@ -588,11 +665,24 @@ class MySQLStore:
 
     @staticmethod
     def _lock_owner(cursor: Any, job: dict) -> None:
+        if check := job.get("lease_check"):
+            check()
         cursor.execute("""SELECT job_id FROM quant_analysis_job WHERE job_id=%s AND worker_token=%s
             AND status IN ('RUNNING',%s) AND lease_until>=UTC_TIMESTAMP(6) FOR UPDATE""",
             (job["job_id"], job["worker_token"], FUND_RUN))
         if cursor.fetchone() is None:
             raise LeaseLostError("量化任务租约已失效")
+
+    @staticmethod
+    def _check_collection_owner(cursor: Any, job: dict) -> None:
+        # 此事务已持有任务行锁，用新语句检查提交边界的数据库时间。
+        if check := job.get("lease_check"):
+            check()
+            cursor.execute("""SELECT job_id FROM quant_analysis_job WHERE job_id=%s AND worker_token=%s
+                AND status='RUNNING' AND lease_until>UTC_TIMESTAMP(6)""", (job["job_id"], job["worker_token"]))
+            if cursor.fetchone() is None:
+                raise LeaseLostError("量化采集任务租约已失效")
+            check()
 
     def freeze_run_input(self, job: dict, value: dict) -> None:
         """仅持租约的计算任务可冻结输入，换领后复用首次确定的范围。"""
@@ -600,6 +690,7 @@ class MySQLStore:
             self._lock_owner(cursor, job)
             cursor.execute("""UPDATE quant_analysis_job SET run_input=%s
                 WHERE job_id=%s AND run_input IS NULL""", (canonical(value), job["job_id"]))
+            self._check_collection_owner(cursor, job)
 
     def run_input(self, owner: str, job_id: str) -> dict | None:
         """读取有权限的原始计算输入，用于证据重放。"""
@@ -626,11 +717,6 @@ class MySQLStore:
                 cursor.executemany("""INSERT INTO quant_analysis_row
                     (job_id,section,row_index,body,security_name,security_name_source)
                     VALUES (%s,%s,%s,%s,%s,%s)""", records)
-            cursor.execute("""UPDATE quant_analysis_job SET status=%s,quality=%s,result=%s,error=%s,
-                worker_token=NULL,lease_until=NULL,finished_time=UTC_TIMESTAMP(6),update_time=UTC_TIMESTAMP(6)
-                WHERE job_id=%s""",
-                ("FAILED" if error else "SUCCEEDED", quality, canonical(result) if result is not None else None,
-                 error, job["job_id"]))
             if followup is not None:
                 owner, request_id, kind, parameters = followup
                 cursor.execute("""INSERT INTO quant_analysis_job
@@ -638,8 +724,22 @@ class MySQLStore:
                     VALUES (%s,%s,%s,%s,'QUEUED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
                     ON DUPLICATE KEY UPDATE job_id=job_id""",
                     (str(uuid4()), owner, request_id, kind, digest([kind, parameters]), canonical(parameters)))
+            guard, values = "", ()
+            if check := job.get("lease_check"):
+                check()
+                guard = " AND worker_token=%s AND status='RUNNING' AND lease_until>UTC_TIMESTAMP(6)"
+                values = (job["worker_token"],)
+            changed = cursor.execute(f"""UPDATE quant_analysis_job SET status=%s,quality=%s,result=%s,error=%s,
+                worker_token=NULL,lease_until=NULL,finished_time=UTC_TIMESTAMP(6),update_time=UTC_TIMESTAMP(6)
+                WHERE job_id=%s{guard}""",
+                ("FAILED" if error else "SUCCEEDED", quality, canonical(result) if result is not None else None,
+                 error, job["job_id"], *values))
+            if check:
+                if changed != 1:
+                    raise LeaseLostError("量化采集任务租约已失效")
+                check()
         if archive is not None:
-            self._write_with_deadlock_retry(write, job=job, symbol=job["parameters"].get("symbol", ""))
+            self._write_with_deadlock_retry(write, job=job, symbol=job["parameters"].get("symbol", ""), finish=True)
         else:
             with self.cursor() as cursor:
                 self._lock_owner(cursor, job)
@@ -661,16 +761,20 @@ class MySQLStore:
             cursor.executemany("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
                 VALUES (%s,'progress',%s,%s) ON DUPLICATE KEY UPDATE body=VALUES(body)""",
                 [(job["job_id"], index, canonical(body)) for index, body in entries.items()])
+            self._check_collection_owner(cursor, job)
 
     def _write_with_deadlock_retry(self, write: Callable[[Any], WriteResult], *,
-                                   job: dict | None, symbol: str) -> WriteResult:
+                                   job: dict | None, symbol: str, finish: bool = False) -> WriteResult:
         for retries, delay in enumerate((0.1, 0.2, None)):
             try:
                 with self.cursor() as cursor:
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     if job is not None:
                         self._lock_owner(cursor, job)
-                    return write(cursor)
+                    result = write(cursor)
+                    if job is not None and not finish:
+                        self._check_collection_owner(cursor, job)
+                    return result
             except OperationalError as exc:
                 if not exc.args or exc.args[0] != MYSQL_DEADLOCK:
                     raise
