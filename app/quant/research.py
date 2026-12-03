@@ -16,11 +16,12 @@ from app.quant.history import (
 )
 from app.quant.pool import Instrument
 from app.quant.requests import PHASES, STRATEGIES
+from app.quant.lease import LeaseLostError
 from app.quant.security_names import snapshot_security_names
 from app.quant.store import PinnedSeries, digest, three_year_boundary, universe_key
 from app.quant.strategy import ResearchStrategy
 from app.quant.universe import UniverseSnapshot
-from app.runtime.source_execution import SourceBusyError, completed, source_batch
+from app.runtime.source_execution import SourceBusyError, SourceControlError, check_source_attempt, completed, source_batch
 
 LOGGER = logging.getLogger(__name__)
 WINDOW = ResearchStrategy.LONG.required_bars
@@ -31,6 +32,8 @@ MINUTE = "MINUTE"
 TRADES = "TRADES"
 BACKFILL_BATCH = 100
 SINA_WORKERS = 4
+BACKFILL_SINA_WORKERS = 2
+TENCENT_BATCH = 10
 TENCENT_WORKERS = 2
 SZSE_WORKERS = 2
 SOURCE_ERRORS = (ValueError, TypeError, KeyError, RuntimeError, OSError)
@@ -332,6 +335,8 @@ class QuantResearch:
                 function, records = self.provider.calendar()
                 complete = sorted({date_text(str(row["trade_date"])[:10]) for row in records})
             except SOURCE_ERRORS as exc:
+                if isinstance(exc, (LeaseLostError, SourceControlError)) and not isinstance(exc, SourceBusyError):
+                    raise
                 LOGGER.warning("量化交易日历采集不可用 type=%s", type(exc).__name__)
             else:
                 if complete:
@@ -376,6 +381,7 @@ class QuantResearch:
         selected = params.get("symbols") or ([params["symbol"]] if "symbol" in params else [])
         nightly = job["owner_id"] == "SYSTEM" and "historyBackfill" not in params and not selected
         frozen = job.get("run_input") or {}
+        start, end = frozen.get("startDate", start), frozen.get("endDate", end)
         if "calendarDates" in frozen:
             dates, refs = frozen["calendarDates"], list(frozen["calendarRefs"])
             complete = frozen.get("calendarComplete", True)
@@ -395,7 +401,8 @@ class QuantResearch:
         frozen_id = frozen.get("universeRevisionId")
         revision, snapshot = None, None
         if frozen_id is not None and "instruments" in frozen:
-            revision = self.universe_revision(kind, group, scope_day, now, revision_id=frozen_id)
+            # 采集可能在首次领取后才归档证券池，恢复时仍按原证据 ID 读取。
+            revision = self.universe_revision(kind, group, scope_day, datetime.now(SHANGHAI), revision_id=frozen_id)
             if revision is None:
                 raise ValueError("已冻结的采集证券池证据不可用")
             snapshot = _restore_snapshot(revision)
@@ -423,6 +430,7 @@ class QuantResearch:
                 snapshot.listing_dates if snapshot else {})
             if not job.get("run_input"):
                 frozen = {
+                    "startDate": start, "endDate": end,
                     "universeDate": scope_day, "universeRevisionId": revision.revision_id if revision else None,
                     "calendarDates": list(dates) if dates is not None else None,
                     "calendarComplete": complete, "calendarRefs": list(refs),
@@ -467,12 +475,18 @@ class QuantResearch:
 
     def _collect_daily_phases(self, job, instruments, snapshot, listings, dates, start, end,
                               complete, recheck, nightly):
+        sina_workers = SINA_WORKERS if nightly or recheck else BACKFILL_SINA_WORKERS
+        check_source_attempt()
         checkpoints = self.store.progress(job)
+        if checkpoints or job.get("retry_count"):
+            LOGGER.info("量化日线断点恢复 jobId=%s retryCount=%d checkpoints=%d symbols=%d",
+                        job["job_id"], job.get("retry_count", 0), len(checkpoints), len(instruments))
         indexed = [(i, item) for i, item in enumerate(instruments)
                    if i not in checkpoints or checkpoints[i].get("pendingFactors")]
         # 指数基准先采，参与排名的股票后采，两类均完成新浪阶段后才进入腾讯。
         indexed.sort(key=lambda value: value[1].asset_type != "INDEX")
         for batch in self._waves(indexed, BACKFILL_BATCH):
+            check_source_attempt()
             pairs = [(item.asset_type, item.symbol) for _, item in batch]
             plans = self.store.collection_days(pairs, dates, listing_dates=listings,
                 amount_days=dates[-20:] if nightly else dates, recheck=recheck) if dates else {}
@@ -525,8 +539,8 @@ class QuantResearch:
                 continue
             stocks = [item.instrument.symbol for item in work if item.instrument.asset_type == "STOCK"]
             anchors = self.store.missing_adjustments(stocks, start, end) if stocks else {}
-            for wave in self._waves(work, SINA_WORKERS):
-                self._load_sina_wave(wave, end)
+            for wave in self._waves(work, sina_workers):
+                self._load_sina_wave(wave, end, workers=sina_workers)
                 if snapshot:
                     self._collect_close_proof(snapshot, wave, end, final=False)
                 for item in wave:
@@ -537,15 +551,15 @@ class QuantResearch:
                         else:
                             item.bases = tuple(value for value in required
                                                if value in anchors.get(item.instrument.symbol, ()))
-                self._finish_sina_wave(job, wave, end)
+                self._finish_sina_wave(job, wave, end, workers=sina_workers)
         checkpoints = self.store.progress(job)
-        fallback = [
-            _DailyWork(index, instruments[index],
-                       {**saved["coverage"], "status": saved["baseStatus"], "reason": saved["baseReason"]},
-                       stock_expected=saved["pendingTencent"], refs=tuple(saved["refs"]))
-            for index, saved in sorted(checkpoints.items()) if saved.get("pendingTencent")
-        ]
-        for wave in self._waves(fallback, BACKFILL_BATCH):
+        fallback = [(index, saved) for index, saved in sorted(checkpoints.items()) if saved.get("pendingTencent")]
+        for batch in self._waves(fallback, TENCENT_BATCH):
+            check_source_attempt()
+            wave = [_DailyWork(index, instruments[index],
+                               {**saved["coverage"], "status": saved["baseStatus"], "reason": saved["baseReason"]},
+                               stock_expected=saved["pendingTencent"], refs=tuple(saved["refs"]))
+                    for index, saved in batch]
             self._load_tencent_wave(wave, end, snapshot)
             if snapshot:
                 self._collect_close_proof(snapshot, wave, end, final=True)
@@ -579,7 +593,7 @@ class QuantResearch:
             with source_batch(source), closing(completed(calls, source=source, max_workers=workers)) as results:
                 for token, value, error, _ in results:
                     key = pending.pop(token)
-                    if error is not None and not isinstance(error, SOURCE_ERRORS):
+                    if error is not None and (isinstance(error, LeaseLostError) or not isinstance(error, SOURCE_ERRORS)):
                         raise error
                     yield key, value, error
         except SourceBusyError as exc:
@@ -591,13 +605,13 @@ class QuantResearch:
         for offset in range(0, len(items), size):
             yield items[offset:offset + size]
 
-    def _load_sina_wave(self, wave, end):
+    def _load_sina_wave(self, wave, end, *, workers: int):
         required = {item.index: item for item in wave if item.missing}
         actions = [(key, lambda src, item=item: src.history(
             item.instrument.asset_type, item.instrument.symbol,
             item.missing[0], item.missing[-1]))
             for key, item in required.items()]
-        for index, value, error in self._source_results(self.provider, "sina", actions, SINA_WORKERS):
+        for index, value, error in self._source_results(self.provider, "sina", actions, workers):
             item = required[index]
             symbol = item.instrument.symbol
             first, last = item.missing[0], item.missing[-1]
@@ -767,12 +781,12 @@ class QuantResearch:
             factor_observed=observed, stock_days=stock_days, stock_unverified=item.stock_unverified,
             source_phase=phase)
 
-    def _finish_sina_wave(self, job, wave, factor_end):
+    def _finish_sina_wave(self, job, wave, factor_end, *, workers: int):
         by_index = {item.index: item for item in wave}
         actions = [((item.index, basis), lambda src, symbol=item.instrument.symbol, basis=basis:
                     src.adjustment(symbol, basis)) for item in wave for basis in item.bases]
         factors, observed = {}, {}
-        for (index, basis), value, error in self._source_results(self.provider, "sina", actions, SINA_WORKERS):
+        for (index, basis), value, error in self._source_results(self.provider, "sina", actions, workers):
             item = by_index[index]
             try:
                 if error is not None:
@@ -825,6 +839,8 @@ class QuantResearch:
                 function, records = self.provider.trades(kind, symbol, day)
                 values = {day: normalize_intraday(records, data_type, day)}
         except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+            if isinstance(exc, (LeaseLostError, SourceControlError)) and not isinstance(exc, SourceBusyError):
+                raise
             LOGGER.warning("量化盘中资料未更新 dataType=%s symbol=%s type=%s", data_type, symbol, type(exc).__name__)
         summary = {"dataType": data_type, "requestedStartDate": day, "requestedEndDate": day,
                    "source": SINA_SOURCE, "sourceFunction": function,

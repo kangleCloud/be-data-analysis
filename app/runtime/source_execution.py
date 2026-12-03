@@ -28,6 +28,7 @@ from app.providers.http import bounded_timeout, error_metadata, quiet_progress
 
 LOGGER = logging.getLogger(__name__)
 quant_job_id: ContextVar[str | None] = ContextVar("quant_job_id", default=None)
+source_attempt_check: ContextVar[Callable[[], None] | None] = ContextVar("source_attempt_check", default=None)
 PREFIX = "stock:source-control:v1:"
 GLOBAL_LIMIT = 6
 BUSINESS_LIMITS = {"market": 4, "quant": 4}
@@ -38,6 +39,14 @@ CLEANUP_SECONDS = 2
 GROUPS = set(SOURCE_LIMITS)
 QuotaKeys = tuple[str, str, str]
 SOURCE_PROTOCOL_MISMATCH = "SOURCE_PROTOCOL_MISMATCH"
+WATCHDOG_REDIS_ERRORS = {78: redis.ConnectionError, 79: redis.TimeoutError, 80: redis.AuthenticationError,
+                         81: redis.exceptions.AuthorizationError, 82: redis.exceptions.NoPermissionError}
+
+
+def check_source_attempt() -> None:
+    """在父线程和隔离源线程中检查所属任务是否仍可执行。"""
+    if check := source_attempt_check.get():
+        check()
 ACQUIRE_SCRIPT = """
 local g, s, b = nil, nil, nil
 local end_global, end_source = tonumber(ARGV[3]), tonumber(ARGV[4])
@@ -444,8 +453,9 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: QuotaKeys, toke
                 if time.monotonic() >= deadline:
                     os._exit(76)
                 control.check(keys, token, guard)
-            except redis.RedisError:
-                os._exit(73)
+            except redis.RedisError as exc:
+                # 认证错误继承 ConnectionError，按具体类型保留故障诊断。
+                os._exit(next((code for code, error in WATCHDOG_REDIS_ERRORS.items() if type(exc) is error), 73))
             except SourceControlError:
                 os._exit(74)
             except Exception:
@@ -566,11 +576,13 @@ class SourceExecutor:
     @contextmanager
     def batch(self, guard: tuple[str, str] | None = None,
               deadline: float | None = None) -> Iterator[None]:
+        check_source_attempt()
         if self.lane is None:
             with self._batch_locked(guard, deadline):
                 yield
             return
-        with collection_entry(self.control.client, lane=self.lane, mode=self.mode) as acquired:
+        with collection_entry(self.control.client, lane=self.lane, mode=self.mode,
+                              recover_transport=source_attempt_check.get() is not None) as acquired:
             if not acquired:
                 raise SourceBusyError('其他采集任务正在运行')
             with self._batch_locked(guard,deadline):
@@ -625,6 +637,7 @@ class SourceExecutor:
         self.cancelled.set()
 
     def _check(self) -> None:
+        check_source_attempt()
         check_entry()
         if (self.cancelled.is_set() or (self.parent_cancel is not None and self.parent_cancel.is_set())
                 or any(event.is_set() for event in self._ancestor_cancellations)):
@@ -633,10 +646,12 @@ class SourceExecutor:
             raise SourceControlError("业务任务锁已失效")
 
     def call(self, call: SourceCall) -> Any:
+        check_source_attempt()
         lane = call.entry_lane or self.lane
         if lane is None:
             return self._call_locked(call)
-        with collection_entry(self.control.client, lane=lane, mode=self.mode) as acquired:
+        with collection_entry(self.control.client, lane=lane, mode=self.mode,
+                              recover_transport=source_attempt_check.get() is not None) as acquired:
             if not acquired:
                 raise SourceBusyError('其他采集任务正在运行')
             return self._call_locked(call)
@@ -660,6 +675,7 @@ class SourceExecutor:
         exitcode = None
         successful = False
         outcome = "失败"
+        failed = False
         quota_started = time.monotonic()
         quota_seconds = None
         failure_kind = None
@@ -684,6 +700,7 @@ class SourceExecutor:
             quota_seconds = time.monotonic()-quota_started
             LOGGER.info("源配额等待耗时 business=%s function=%s seconds=%.3f",
                         call.business, call.function, quota_seconds)
+            self._check()
             queue = self.context.Queue()
             process = self.context.Process(target=self.worker, args=(queue, self.redis_url, call, keys, token,
                 guard, request_deadline, self.read_seconds, os.getpid(), requested), daemon=True)
@@ -714,6 +731,13 @@ class SourceExecutor:
                             if not requested.is_set():
                                 raise SourceNotStartedError("源预算结束，尚未发起请求")
                             raise TimeoutError("源调用超过预算")
+                        redis_error = WATCHDOG_REDIS_ERRORS.get(process.exitcode)
+                        if redis_error is not None:
+                            raise SourceControlError(f"源 Redis 控制失效 exitcode={process.exitcode}", metadata={
+                                "exception_type": redis_error.__name__, "root_type": redis_error.__name__,
+                                "http_status": None, "category": "CONTROL", "reason": "REDIS_CONTROL_ERROR",
+                                "source_pid": self.source_pid,
+                            })
                         watchdog_reason = {73: "REDIS_CONTROL_ERROR", 74: "SOURCE_CONTROL_INVALID",
                                            77: "SOURCE_PARENT_EXIT"}.get(process.exitcode)
                         if watchdog_reason is not None:
@@ -735,6 +759,7 @@ class SourceExecutor:
             outcome = "成功后清理"
             return result
         except BaseException as exc:
+            failed = True
             log = LOGGER.info if isinstance(exc, (SourceThrottledError, SourceNotStartedError, SourceCoolingError)) else LOGGER.warning
             if isinstance(exc, SourceControlError):
                 outcome = "取消"
@@ -771,14 +796,20 @@ class SourceExecutor:
                 exitcode = process.exitcode
                 process.close()
             try:
-                if queue is not None:
-                    queue.close()
-                if (self.source_pid is not None and call.function == "stock_fund_flow_individual_ths"
-                        and call.parameters.get("symbol") == "即时"):
-                    self.control.release_extra(call.group, token, business=call.business)
-            finally:
-                if keys is not None:
-                    self.control.release(keys, token)
+                try:
+                    if queue is not None:
+                        queue.close()
+                    if (self.source_pid is not None and call.function == "stock_fund_flow_individual_ths"
+                            and call.parameters.get("symbol") == "即时"):
+                        self.control.release_extra(call.group, token, business=call.business)
+                finally:
+                    if keys is not None:
+                        self.control.release(keys, token)
+            except redis.RedisError as exc:
+                LOGGER.warning("源配额释放失败 business=%s function=%s type=%s",
+                               call.business, call.function, type(exc).__name__)
+                if not failed:
+                    raise
             if quota_seconds is None:
                 LOGGER.info("源配额等待耗时 business=%s function=%s seconds=%.3f",
                             call.business, call.function, time.monotonic()-quota_started)
@@ -825,6 +856,7 @@ def completed(actions: list[tuple[str, str, Callable[..., Any]]], *, source: Any
     """完整市场最多四项候选在途；父流程到期等待不占源配额。"""
     if max_workers == 1:
         for key, group, function in actions:
+            check_source_attempt()
             executor = getattr(source, 'executor', None)
             try:
                 if executor is not None:
@@ -859,6 +891,7 @@ def completed(actions: list[tuple[str, str, Callable[..., Any]]], *, source: Any
         if executor is not None:
             isolated.executor = executor
         def invoke():
+            check_source_attempt()
             try:
                 if executor is not None:
                     executor._check()
@@ -874,6 +907,7 @@ def completed(actions: list[tuple[str, str, Callable[..., Any]]], *, source: Any
 
     try:
         while waiting or pending:
+            check_source_attempt()
             check_entry()
             parent = getattr(source, 'executor', None)
             if parent is not None:

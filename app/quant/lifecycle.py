@@ -46,7 +46,10 @@ async def quant_lifecycle(settings: Settings, store: MySQLStore | None):
             provider = AkShareQuantProvider(timeout, executor=executor,
                                            calendar_source=AkShareCalendarSource(timeout, executor=calendar_executor))
             universe = DailyUniverse(ExchangeQuantUniverseProvider(timeout, executor=executor))
-            worker = QuantWorker(settings, store, QuantResearch(store, provider, daily_universe=universe), client)
+            worker_store = store.for_background_worker()
+            cleanup.callback(_stop, "quant-mysql-pool", worker_store.close)
+            research = QuantResearch(worker_store, provider, daily_universe=universe)
+            worker = QuantWorker(settings, worker_store, research, client)
             executor.parent_cancel = calendar_executor.parent_cancel = worker.stopped
             cleanup.callback(_stop, "quant-worker", worker.stop)
             worker.start()
