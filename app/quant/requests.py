@@ -8,11 +8,11 @@ from uuid import UUID
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.store import three_year_boundary
+from app.quant.strategy import STRATEGY_CODES as STRATEGIES, ResearchStrategy
 
 KINDS = ("COLLECT", "RESEARCH", "BACKTEST", "AI_ANALYSIS")
 STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")
 SECTIONS = ("coverage", "candidates", "factors", "orders", "trades", "equity", "marketData", "evidence")
-STRATEGIES = ("short", "medium", "long")
 PHASES = ("sampleIn", "validation", "sampleOut")
 COSTS = ("buyCommission", "sellCommission", "sellTax", "slippage", "minCommission")
 PERIODS = (1, 5, 15, 30, 60)
@@ -193,4 +193,11 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
     if parameters.get("symbol") is not None:
         validate_symbol("STOCK", parameters["symbol"])
         result["symbol"] = parameters["symbol"]
+    if parameters.get("strategy") is not None:
+        if "symbol" not in result:
+            raise ValueError("按策略解读需要指定股票")
+        try:
+            result["strategy"] = ResearchStrategy(parameters["strategy"]).value
+        except ValueError as exc:
+            raise ValueError("AI 解读策略无效") from exc
     return result

@@ -12,6 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.quant.history import validate_symbol
+from app.quant.strategy import ResearchStrategy
 from app.quant.universe import STOCK_GROUP
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -262,18 +263,38 @@ def missing_required_factors(strategy: str, factors: dict[str, Any]) -> list[str
     return [name for name, _, _ in _CORE_SCORES[strategy] if _value(factors, name) is None]
 
 
-def _eligible(name: str, factors: dict[str, Any]) -> bool:
-    if missing_required_factors(name, factors):
-        return False
-    trend = _value(factors, f"trend_{ {'short': 20, 'medium': 60, 'long': 120}[name] }d")
-    if trend is None or trend <= 0:
-        return False
-    if name == "short":
-        return 0 < _value(factors, "return_5d") <= .15
-    if name == "medium":
+def eligibility_blockers(name: str, factors: dict[str, Any]) -> list[str]:
+    """用原入选门槛解释已归档的 2.0.0 策略因子。"""
+    strategy = ResearchStrategy(name)
+    missing = missing_required_factors(name, factors)
+    if missing:
+        return ["必需因子不可用：" + "、".join(missing)]
+    horizon = strategy.required_bars - 1
+    trend = _value(factors, f"trend_{horizon}d")
+    blockers = [f"收盘价未站上 {horizon} 日均线"] if trend is not None and trend <= 0 else []
+    if trend is None:
+        blockers.append(f"缺少 {horizon} 日趋势证据")
+    if strategy is ResearchStrategy.SHORT:
+        momentum = _value(factors, "return_5d")
+        if not 0 < momentum <= .15:
+            blockers.append("5 日涨幅未达到大于 0% 且不超过 15% 的条件")
+    elif strategy is ResearchStrategy.MEDIUM:
         ma20, ma60 = _value(factors, "ma_20d"), _value(factors, "ma_60d")
-        return ma20 is not None and ma60 is not None and ma20 > ma60
-    return _value(factors, "return_120d") is not None and _value(factors, "return_120d") > 0
+        if ma20 is None or ma60 is None:
+            blockers.append("缺少 20 日或 60 日均线证据")
+        elif not ma20 > ma60:
+            blockers.append("20 日均线未高于 60 日均线")
+    else:
+        momentum = _value(factors, "return_120d")
+        if momentum is None:
+            blockers.append("缺少 120 日收益证据")
+        elif not momentum > 0:
+            blockers.append("120 日收益未大于 0%")
+    return blockers
+
+
+def _eligible(name: str, factors: dict[str, Any]) -> bool:
+    return not eligibility_blockers(name, factors)
 
 
 def calculate(request: dict[str, Any], *, ranked: bool = True, describe_unverified: bool = False) -> dict[str, Any]:
