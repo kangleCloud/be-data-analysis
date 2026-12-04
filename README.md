@@ -33,6 +33,8 @@ AKShare 市场数据采集程序。每轮采集同花顺行业、概念与个股
 | --- | --- |
 | `REDIS_URL`、`REDIS_PASSWORD`、`REDIS_PORT`、`REDIS_DB` | Redis 地址、密码、端口和库 |
 | `SOURCE_TIMEOUT_SECONDS`、`REDIS_LOCK_SECONDS` | 源请求读取超时和采集锁有效期 |
+| `MONITOR_ENABLED` | 个股、ETF、市场行情和全市场资金的调度、内部接口及 CLI，默认 `true` |
+| `QUANT_ENABLED` | 量化 Worker、自动入队、基本面、内部接口和 CLI，默认 `true` |
 | `STOCK_MONITOR_XQ_ENABLED`、`XUEQIU_TOKEN` | 雪球开关和访问令牌 |
 | `STOCK_MONITOR_INTERNAL_TOKEN` | 内部接口鉴权令牌 |
 | `SERVICE_HOST`、`SERVICE_PORT`、`SERVICE_LOG_LEVEL` | 服务监听地址、端口和日志级别 |
@@ -71,13 +73,26 @@ python -m app serve --config prod
 APP_ENV=dev python -m app collect
 ```
 
-`serve` 启动健康接口与内置调度：个股、ETF、市场行情、资金各自独立120秒周期，同任务不重叠、不积压或补跑。自动与手动共享全局 6 路、市场和量化各 4 路及单源配额；个股和市场行情各最多三项在途，ETF全表及资金分页按原业务复用。详见[采样调度与并发](docs/runtime/sampling-scheduling.md)。北京时间交易日上午 09:30–11:30、下午 13:00–15:10 每两分钟尝试采集一次。两次市场启动至少120秒；快轮按定点节奏，耗时>=120秒的慢轮完成回收后若仍在交易窗口立即接续；不补历史时段、不重叠，非交易日由交易日历跳过。locked/throttled等快速退出等待下一定点，不忙循环。CLI `collect` 使用 auto，可在采集窗口内主动触发，但仍受 Redis 锁、120 秒最小间隔和源冷却限制。
+`serve` 提供健康接口。监控开启时，个股、ETF、市场行情和资金各按独立的 120 秒周期运行，同任务不重叠、不积压或补跑。自动与手动共享全局 6 路、市场和量化各 4 路及单源配额；个股和市场行情各最多三项在途，ETF全表及资金分页按原业务复用。详见[采样调度与并发](docs/runtime/sampling-scheduling.md)。北京时间交易日上午 09:30–11:30、下午 13:00–15:10 每两分钟尝试采集一次。两次市场启动至少120秒；快轮按定点节奏，耗时>=120秒的慢轮完成回收后若仍在交易窗口立即接续；不补历史时段、不重叠，非交易日由交易日历跳过。locked/throttled等快速退出等待下一定点，不忙循环。CLI `collect` 使用 auto，可在采集窗口内主动触发，但仍受 Redis 锁、120 秒最小间隔和源冷却限制。
 
-交易日历通过 AKShare 新浪接口独立刷新后缓存在 Redis DB 2；启动时补建，每月 1 日北京时间 00:10 常规刷新，失败自动重试每天最多一次。缓存未覆盖当天时不会凭工作日推断交易日，市场快照降级、个股跳过。`python -m app calendar-refresh` 可手动触发受限频保护的自动刷新。受保护的同步手动任务接口见 [交易日历与内部任务 V1](docs/calendar/trading-calendar-jobs-v1.md)。
+交易日历通过 AKShare 新浪接口独立刷新后缓存在 Redis DB 2。监控启用，或量化启用且配置了 MySQL 时，服务启动时补建一次，每月 1 日北京时间 00:10 常规刷新，失败自动重试每天最多一次。缓存未覆盖当天时不会凭工作日推断交易日，市场快照降级、个股跳过。`python -m app calendar-refresh` 可手动触发受限频保护的自动刷新。受保护的同步手动任务接口见 [交易日历与内部任务 V1](docs/calendar/trading-calendar-jobs-v1.md)。
 
 本机 scheduler 使用 `/scheduler/api/local/market-data/v1` 下的八个固定 POST 业务入口，真实回环直连无需令牌；Java 调用 Python 内部接口仍需 `X-Internal-Token`。八项映射、同步结果与等待上限见上述文档。
 
 第三方接口说明可通过 `python -m app sources` 查看，`--json` 输出完整静态元数据；命令不读取配置、不连接 Redis、不请求源站。13 个唯一函数、14 种参数组合及只读源验证/完整刷新区别见 [数据源与手动健康验证](docs/providers/source-health-check.md)。
+
+### 本地仅启动量化补跑
+
+在私有 `.env.dev` 中配置本地补跑要用的 Redis 和量化 MySQL，并设置以下开关。
+
+```dotenv
+QUANT_ENABLED=true
+MONITOR_ENABLED=false
+```
+
+运行 `python -m app serve --config dev`，从工作台的「历史日线 → 补齐缺口」提交任务。Worker 会继续领取所连 MySQL 中的已有任务，盘后入队和基本面自动任务也按原规则运行。共享交易日历继续刷新。
+
+开关接受 `true/false/1/0`，修改后重启生效。被关闭的内部接口通过鉴权后返回 HTTP 503，对应 CLI 返回非零退出码。两项均关闭时，`/health`、`calendar-refresh` 及其内部刷新接口仍可用。
 
 ## 服务器容器部署
 
@@ -122,7 +137,7 @@ tail -f /data/logs/be-data-analysis/service.log
 
 ## 本机手动刷新模式
 
-内部 POST 先验证 `X-Internal-Token`，再验证 `X-Collection-Mode`：缺省为 `auto`，仅接受精确的 `auto`、`manual`，其他值返回400。四种 jobs 刷新、股票/ETF字典和资料以及ETF资产配置均支持，同步返回原响应，不新增jobId。Java只有八个scheduler本机回环POST明确发送manual；admin、定时与CLI保持auto。
+内部 POST 先验证 `X-Internal-Token`。业务开启时再验证 `X-Collection-Mode`，缺省为 `auto`，仅接受精确的 `auto`、`manual`，其他值返回 400。四种 jobs 刷新、股票/ETF字典和资料以及ETF资产配置均支持，同步返回原响应，不新增jobId。Java只有八个scheduler本机回环POST明确发送manual；admin、定时与CLI保持auto。
 
 manual每请求独立执行器，个股/市场行情子集最多三项在途，完整市场四个候选、即时资金两页窗口，其他批次仍串行，跳过采集任务和入口锁、普通故障冷却及 120 秒、单股、资料 1800 秒和日历刷新间隔，并继续遵守三层源配额。manual成功与普通失败不读取、写入或续期AUTO普通冷却/间隔/采集锁。
 

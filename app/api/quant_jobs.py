@@ -8,6 +8,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
+from app.core.config import Settings
 from app.quant.fundamental_preview import FundamentalPreview, PreviewUnavailable
 from app.quant.fundamental_store import FundamentalStore
 from app.quant.history import SHANGHAI, validate_symbol
@@ -22,23 +23,30 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
 
 
-def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
+def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
     """支持 Java 中转的量化任务申请、读取及数据分页。"""
-    router = APIRouter(prefix="/internal/quant/v2/jobs", tags=["量化研究任务"])
     archive = QuantResearch(store, None)
     fundamentals = FundamentalStore(store)
     preview = FundamentalPreview(settings)
 
-    def authenticate(token: Annotated[str | None, Header(alias="X-Internal-Token")] = None) -> None:
+    def authorize(token: Annotated[str | None, Header(alias="X-Internal-Token")] = None) -> None:
         expected = settings.stock_monitor_internal_token.get_secret_value()
         if not expected:
             raise HTTPException(503, "内部接口令牌未配置")
         if token is None or not hmac.compare_digest(token, expected):
             raise HTTPException(401, "内部接口认证失败")
+        if not settings.quant_enabled:
+            raise HTTPException(503, "量化业务已关闭")
 
-    def authorize(_authenticated: Annotated[None, Depends(authenticate)]) -> None:
+    def require_store() -> None:
         if store is None:
             raise HTTPException(503, "量化 MySQL 未配置")
+
+    router = APIRouter(
+        prefix="/internal/quant/v2/jobs",
+        tags=["量化研究任务"],
+        dependencies=[Depends(authorize)],
+    )
 
     def db(action, *args):
         try:
@@ -55,7 +63,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
-    @router.post("", status_code=202, summary="提交盘后量化任务", dependencies=[Depends(authorize)])
+    @router.post("", status_code=202, summary="提交盘后量化任务", dependencies=[Depends(require_store)])
     def submit(body: dict) -> dict:
         try:
             owner = owner_text(body.get("ownerId"))
@@ -66,7 +74,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(422, str(exc)) from exc
         return db(store.submit, owner, request, kind, parameters)
 
-    @router.get("", summary="查询量化任务列表", dependencies=[Depends(authorize)])
+    @router.get("", summary="查询量化任务列表", dependencies=[Depends(require_store)])
     def list_jobs(ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
                   pageSize: Annotated[int, Query(ge=1, le=100)] = 20,
                   kind: str | None = None, status: str | None = None) -> dict:
@@ -75,7 +83,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(422, "任务类型或状态筛选无效")
         return db(store.list, owner, pageNum, pageSize, kind, status)
 
-    @router.get("/backtest-options", summary="分页查询可回测证券", dependencies=[Depends(authorize)])
+    @router.get("/backtest-options", summary="分页查询可回测证券", dependencies=[Depends(require_store)])
     def backtest_options(ownerId: str, assetType: str, group: str, startDate: str, endDate: str,
                          keyword: str = "", pageNum: Annotated[int, Query(ge=1)] = 1,
                          pageSize: Annotated[int, Query(ge=1, le=100)] = 20) -> dict:
@@ -86,7 +94,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(422, str(exc)) from exc
         return db(store.backtest_options, *scope, pageNum, pageSize)
 
-    @router.get("/coverage-audit", summary="只读对账指定交易日", dependencies=[Depends(authorize)])
+    @router.get("/coverage-audit", summary="只读对账指定交易日", dependencies=[Depends(require_store)])
     def coverage_audit(ownerId: str, tradeDate: str, assetType: str = "STOCK", group: str | None = None,
                        status: str | None = None, pageNum: Annotated[int, Query(ge=1)] = 1,
                        pageSize: Annotated[int, Query(ge=1, le=100)] = 20) -> dict:
@@ -97,7 +105,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(422, str(exc)) from exc
         return db(archive.coverage_audit, *scope, pageNum, pageSize)
 
-    @router.get("/minute-archive", summary="只读查询归档分钟行情", dependencies=[Depends(authorize)])
+    @router.get("/minute-archive", summary="只读查询归档分钟行情", dependencies=[Depends(require_store)])
     def minute_archive(ownerId: str, symbol: str, tradeDate: str, period: int,
                        pageNum: Annotated[int, Query(ge=1)] = 1,
                        pageSize: Annotated[int, Query(ge=1, le=100)] = 20) -> dict:
@@ -111,7 +119,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(422, str(exc)) from exc
         return db(store.minute_archive, symbol, day, period, pageNum, pageSize)
 
-    @router.get("/fundamentals/preview", summary="实时核验单股基本面和公告", dependencies=[Depends(authenticate)])
+    @router.get("/fundamentals/preview", summary="实时核验单股基本面和公告")
     def fundamental_preview(ownerId: str, symbol: str) -> dict:
         identity(ownerId)
         try:
@@ -123,7 +131,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
         except PreviewUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
 
-    @router.get("/{job_id}", summary="读取量化任务状态及摘要", dependencies=[Depends(authorize)])
+    @router.get("/{job_id}", summary="读取量化任务状态及摘要", dependencies=[Depends(require_store)])
     def detail(job_id: str, ownerId: str) -> dict:
         owner, job = identity(ownerId, job_id)
         result = db(store.get, owner, job)
@@ -137,7 +145,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
                 saved["replayable"] = saved["replayDataFrom"] >= boundary
         return result
 
-    @router.get("/{job_id}/fundamentals", summary="读取研究信号时点的基本面和公告", dependencies=[Depends(authorize)])
+    @router.get("/{job_id}/fundamentals", summary="读取研究信号时点的基本面和公告", dependencies=[Depends(require_store)])
     def fundamental_detail(job_id: str, ownerId: str, symbol: str) -> dict:
         owner, job = identity(ownerId, job_id)
         try:
@@ -149,7 +157,7 @@ def create_quant_jobs_router(settings: Any, store: Any) -> APIRouter:
             raise HTTPException(404, "量化任务或任务内证券不存在")
         return db(fundamentals.view, symbol, *cutoff)
 
-    @router.get("/{job_id}/rows", summary="分页查看原始行情或量化结果明细", dependencies=[Depends(authorize)])
+    @router.get("/{job_id}/rows", summary="分页查看原始行情或量化结果明细", dependencies=[Depends(require_store)])
     def rows(job_id: str, ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
              pageSize: Annotated[int, Query(ge=1, le=100)] = 20, section: str | None = None,
              strategy: str | None = None, symbol: str | None = None,

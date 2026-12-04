@@ -8,7 +8,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import redis
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from app.core.config import Settings
@@ -39,14 +39,20 @@ def create_etf_router(
     settings: Settings, *, provider_factory: Callable[[], Any] | None = None,
     redis_factory: Callable[[], Any] | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/internal/etf-monitor/v1", tags=["ETF 内部同步"])
-
-    def authorize(token: str | None) -> None:
+    def authorize(token: str | None = Header(default=None, alias="X-Internal-Token")) -> None:
         expected = settings.stock_monitor_internal_token.get_secret_value()
         if not expected:
             raise HTTPException(status_code=503, detail="内部接口令牌未配置")
         if token is None or not hmac.compare_digest(token, expected):
             raise HTTPException(status_code=401, detail="内部接口认证失败")
+        if not settings.monitor_enabled:
+            raise HTTPException(status_code=503, detail="监控业务已关闭")
+
+    router = APIRouter(
+        prefix="/internal/etf-monitor/v1",
+        tags=["ETF 内部同步"],
+        dependencies=[Depends(authorize)],
+    )
 
     def provider(mode: str) -> Any:
         return provider_factory() if provider_factory else AkShareEtfProvider(
@@ -70,10 +76,8 @@ def create_etf_router(
 
     @router.post("/dictionary", summary="同步非东财 ETF 字典")
     def dictionary(
-        x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
         x_collection_mode: str | None = Header(default=None, alias="X-Collection-Mode"),
     ) -> dict[str, Any]:
-        authorize(x_internal_token)
         mode = collection_mode(x_collection_mode)
         client = None
         try:
@@ -103,10 +107,8 @@ def create_etf_router(
     @router.post("/profiles", summary="同步同花顺 ETF 基本资料")
     def profile_list(
         request: ProfilesRequest,
-        x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
         x_collection_mode: str | None = Header(default=None, alias="X-Collection-Mode"),
     ) -> dict[str, Any]:
-        authorize(x_internal_token)
         mode = collection_mode(x_collection_mode)
         symbols = [etf_symbol(value) for value in request.symbols]
         if (not symbols or len(symbols) > 10 or None in symbols
@@ -144,10 +146,8 @@ def create_etf_router(
     @router.post("/asset-allocation", summary="同步雪球基金资产配置")
     def allocation(
         request: AllocationRequest,
-        x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
         x_collection_mode: str | None = Header(default=None, alias="X-Collection-Mode"),
     ) -> dict[str, Any]:
-        authorize(x_internal_token)
         mode = collection_mode(x_collection_mode)
         if not settings.stock_monitor_xq_enabled or not settings.xueqiu_token.get_secret_value():
             raise HTTPException(status_code=503, detail={"reason":"DISABLED","message":"雪球生产采集未启用"})

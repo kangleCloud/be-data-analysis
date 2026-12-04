@@ -4,7 +4,7 @@ import logging
 import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
@@ -19,6 +19,7 @@ from app.api.jobs import create_jobs_router
 from app.runtime.market_lifecycle import market_lifecycle
 from app.api.stock_monitor import create_monitor_router
 from app.api.quant_jobs import create_quant_jobs_router
+from app.calendar.scheduler import calendar_lifecycle
 from app.quant.lifecycle import quant_lifecycle
 from app.quant.store import MySQLStore
 
@@ -34,13 +35,24 @@ def create_app(
     quant_store: Any = None,
 ) -> FastAPI:
     configured = settings or get_settings()
-    store = quant_store or (MySQLStore(configured) if configured.quant_mysql_host else None)
+    store = None
+    if configured.quant_enabled:
+        store = quant_store
+        if store is None and configured.quant_mysql_host:
+            store = MySQLStore(configured)
+
     @asynccontextmanager
     async def lifespan(_application: FastAPI):
         if not scheduler_enabled:
             yield
             return
-        async with market_lifecycle(configured), quant_lifecycle(configured, store):
+        async with AsyncExitStack() as stack:
+            if configured.monitor_enabled or store is not None:
+                await stack.enter_async_context(calendar_lifecycle(configured))
+            if configured.monitor_enabled:
+                await stack.enter_async_context(market_lifecycle(configured))
+            if store is not None:
+                await stack.enter_async_context(quant_lifecycle(configured, store))
             yield
 
     application = FastAPI(title="be-data-analysis", version="1.0.0", lifespan=lifespan)
