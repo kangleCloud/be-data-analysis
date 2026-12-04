@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import statistics
 from datetime import date, datetime, time
@@ -13,6 +14,7 @@ import pandas as pd
 from akquant import OrderSide, Strategy, TimeInForce
 from akquant.backtest.fill_mode import NextOpen
 
+from app.core.logging import ShanghaiFormatter
 from app.quant.history import MAIN_BOARD
 from app.quant.strategy import ResearchStrategy
 from app.quant.universe import STOCK_GROUP
@@ -26,6 +28,18 @@ _LOT_SIZE = 100
 _CLOCK_SYMBOL = "QUANT_SESSION_CLOCK"
 _STOPS = {ResearchStrategy.SHORT: 0.05, ResearchStrategy.MEDIUM: 0.08, ResearchStrategy.LONG: 0.12}
 _PERIODS = {item.value: (item.min_days, item.max_days, _STOPS[item]) for item in ResearchStrategy}
+
+
+def configure_engine_logging() -> None:
+    """让 AKQuant 使用应用的日期格式，并保留它的日志脱敏。"""
+    root = logging.getLogger()
+    formatter = next((handler.formatter for handler in root.handlers
+                      if isinstance(handler.formatter, ShanghaiFormatter)), None)
+    if formatter is None:
+        return
+    logger = akquant.configure_logging(akquant.LogConfig(level=root.level, propagate=False))
+    for handler in logger.handlers:
+        handler.setFormatter(formatter)
 
 
 class _Invalid(ValueError):

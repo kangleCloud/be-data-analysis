@@ -6,7 +6,7 @@ from typing import Any
 
 from app.quant.fundamental_data import PUBLIC_NOTICE, THS_FUNCTION, next_trading_dates, notice_risks, notice_visibility, recent_periods
 from app.quant.history import SHANGHAI
-from app.quant.store import FUNDAMENTAL_JOB, FUND_QUEUE, FUND_RUN, MySQLStore, canonical, local_iso, three_year_boundary, universe_key, utc
+from app.quant.store import MySQLStore, canonical, local_iso, three_year_boundary, universe_key, utc, write_batches
 
 
 REPORT_SERIES = "FUND_REPORT"
@@ -84,12 +84,7 @@ class FundamentalStore:
 
     def quant_active(self, *, include_fundamentals: bool = False) -> bool:
         """把后台数据库任务的运行及等待机会留给采集和排名。"""
-        active = ("status IN ('RUNNING','QUEUED',%s,%s)" if include_fundamentals
-                  else f"status IN ('RUNNING','QUEUED') AND NOT {FUNDAMENTAL_JOB}")
-        parameters = (FUND_QUEUE, FUND_RUN) if include_fundamentals else ()
-        with self.database.cursor() as cursor:
-            cursor.execute(f"SELECT 1 FROM quant_analysis_job WHERE {active} LIMIT 1", parameters)
-            return cursor.fetchone() is not None
+        return self.database.has_active_jobs(include_fundamentals=include_fundamentals)
 
     def universe_symbols(self, now: datetime) -> list[str]:
         """从最近已核验证券池取得初始采集范围。"""
@@ -146,11 +141,11 @@ class FundamentalStore:
                            item["dateOnly"], utc(available) if available else None, utc(captured), canonical(body),
                            item["kind"] in {"REPORT", "CORRECTION"}))
         if values:
-            cursor.executemany("""INSERT INTO quant_fundamental_notice (symbol,notice_id,report_period,kind,
+            write_batches(cursor, """INSERT INTO quant_fundamental_notice (symbol,notice_id,report_period,kind,
                 announced_time,date_only,available_time,captured_time,body,refresh_pending)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", values)
         if superseded:
-            cursor.executemany("UPDATE quant_fundamental_notice SET refresh_pending=FALSE WHERE id=%s", superseded)
+            write_batches(cursor, "UPDATE quant_fundamental_notice SET refresh_pending=FALSE WHERE id=%s", superseded)
 
     def save_notice_day(self, day: str, notices: list[dict], captured: datetime) -> None:
         """公告版本与当天成功收据同事务追加，空查询也有进度。"""
@@ -158,7 +153,7 @@ class FundamentalStore:
             self._archive_notices(cursor, notices, captured)
             cursor.execute("""INSERT INTO quant_fundamental_scan (scan_date,completed_time)
                 VALUES (%s,%s) ON DUPLICATE KEY UPDATE completed_time=VALUES(completed_time)""", (day, utc(captured)))
-        self.database._write_with_deadlock_retry(write, job=None, symbol="")
+        self.database._write_with_deadlock_retry(write, job=None, symbol="", stage="write_announcements")
 
     def resolve_notice_visibility(self, trading_days: dict[str, str]) -> None:
         """填充待交易日历的日期级可见时间，已有可见时间无需改写。"""
@@ -166,7 +161,7 @@ class FundamentalStore:
             return
         last_id = 0
         while True:
-            with self.database.cursor() as cursor:
+            with self.database.cursor(stage="resolve_announcement_visibility") as cursor:
                 cursor.execute("""SELECT notice.id,notice.announced_time,notice.captured_time,EXISTS (
                         SELECT 1 FROM quant_fundamental_notice AS older WHERE older.symbol=notice.symbol
                             AND older.notice_id=notice.notice_id AND older.id<notice.id
@@ -183,7 +178,7 @@ class FundamentalStore:
                         available = max(utc(visible), row["captured_time"]) if row["revised"] else utc(visible)
                         updates.append((available, row["id"]))
                 if updates:
-                    cursor.executemany("""UPDATE quant_fundamental_notice SET available_time=%s
+                    write_batches(cursor, """UPDATE quant_fundamental_notice SET available_time=%s
                         WHERE id=%s AND available_time IS NULL""", updates)
                 last_id = page[-1]["id"]
 
@@ -232,7 +227,7 @@ class FundamentalStore:
         """按捕获和已知披露边界发布指标，并只完成确实取得的请求。"""
         self.database._write_with_deadlock_retry(
             lambda cursor: self._archive_reports(cursor, day, symbol, reports, requests, captured),
-            job=None, symbol=symbol,
+            job=None, symbol=symbol, stage="write_financials",
         )
 
     def _archive_reports(self, cursor: Any, day: str, symbol: str, reports: dict[str, dict],
@@ -257,7 +252,7 @@ class FundamentalStore:
                 attempted_date=GREATEST(attempted_date,VALUES(attempted_date))""", (symbol, bool(saved), day))
         covered = [(notice_id,) for notice_id, period in requests.items() if period in saved or period is None and saved]
         if covered:
-            cursor.executemany("UPDATE quant_fundamental_notice SET refresh_pending=FALSE WHERE id=%s", covered)
+            write_batches(cursor, "UPDATE quant_fundamental_notice SET refresh_pending=FALSE WHERE id=%s", covered)
         return len(saved)
 
     def finish_single(self, job: dict, reports: dict[str, dict] | None, notices: list[dict] | None,

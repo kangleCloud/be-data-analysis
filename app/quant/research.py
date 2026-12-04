@@ -21,7 +21,7 @@ from app.quant.security_names import snapshot_security_names
 from app.quant.store import PinnedSeries, digest, three_year_boundary, universe_key
 from app.quant.strategy import ResearchStrategy
 from app.quant.universe import UniverseSnapshot
-from app.runtime.source_execution import SourceBusyError, SourceControlError, check_source_attempt, completed, source_batch
+from app.runtime.source_execution import SourceBusyError, SourceControlError, check_source_attempt, completed, quant_job_id, source_batch
 
 LOGGER = logging.getLogger(__name__)
 WINDOW = ResearchStrategy.LONG.required_bars
@@ -485,7 +485,8 @@ class QuantResearch:
                    if i not in checkpoints or checkpoints[i].get("pendingFactors")]
         # 指数基准先采，参与排名的股票后采，两类均完成新浪阶段后才进入腾讯。
         indexed.sort(key=lambda value: value[1].asset_type != "INDEX")
-        for batch in self._waves(indexed, BACKFILL_BATCH):
+        for number, batch in enumerate(self._waves(indexed, BACKFILL_BATCH), 1):
+            batch_started = monotonic()
             check_source_attempt()
             pairs = [(item.asset_type, item.symbol) for _, item in batch]
             plans = self.store.collection_days(pairs, dates, listing_dates=listings,
@@ -535,26 +536,28 @@ class QuantResearch:
                     work.append(_DailyWork(index, instrument, row, missing=needed, refs=tuple(reference_ids),
                                            stock_expected=needed))
             self.store.save_progress(job, ready)
-            if not work:
-                continue
-            stocks = [item.instrument.symbol for item in work if item.instrument.asset_type == "STOCK"]
-            anchors = self.store.missing_adjustments(stocks, start, end) if stocks else {}
-            for wave in self._waves(work, sina_workers):
-                self._load_sina_wave(wave, end, workers=sina_workers)
-                if snapshot:
-                    self._collect_close_proof(snapshot, wave, end, final=False)
-                for item in wave:
-                    if item.instrument.asset_type == "STOCK":
-                        required = ("qfq",) if nightly else ("qfq", "hfq")
-                        if item.primary or item.stock_expected:
-                            item.bases = required
-                        else:
-                            item.bases = tuple(value for value in required
-                                               if value in anchors.get(item.instrument.symbol, ()))
-                self._finish_sina_wave(job, wave, end, workers=sina_workers)
+            if work:
+                stocks = [item.instrument.symbol for item in work if item.instrument.asset_type == "STOCK"]
+                anchors = self.store.missing_adjustments(stocks, start, end) if stocks else {}
+                for wave in self._waves(work, sina_workers):
+                    self._load_sina_wave(wave, end, workers=sina_workers)
+                    if snapshot:
+                        self._collect_close_proof(snapshot, wave, end, final=False)
+                    for item in wave:
+                        if item.instrument.asset_type == "STOCK":
+                            required = ("qfq",) if nightly else ("qfq", "hfq")
+                            if item.primary or item.stock_expected:
+                                item.bases = required
+                            else:
+                                item.bases = tuple(value for value in required
+                                                   if value in anchors.get(item.instrument.symbol, ()))
+                    self._finish_sina_wave(job, wave, end, workers=sina_workers)
+            LOGGER.info("量化日线批次 jobId=%s phase=sina batch=%d symbols=%d committedCheckpoints=%d instrumentWrites=%d seconds=%.3f",
+                        job["job_id"], number, len(batch), len(ready) + len(work), len(work), monotonic() - batch_started)
         checkpoints = self.store.progress(job)
         fallback = [(index, saved) for index, saved in sorted(checkpoints.items()) if saved.get("pendingTencent")]
-        for batch in self._waves(fallback, TENCENT_BATCH):
+        for number, batch in enumerate(self._waves(fallback, TENCENT_BATCH), 1):
+            batch_started = monotonic()
             check_source_attempt()
             wave = [_DailyWork(index, instruments[index],
                                {**saved["coverage"], "status": saved["baseStatus"], "reason": saved["baseReason"]},
@@ -565,6 +568,8 @@ class QuantResearch:
                 self._collect_close_proof(snapshot, wave, end, final=True)
             for item in wave:
                 self._save_daily_work(job, item, phase="tencent")
+            LOGGER.info("量化日线批次 jobId=%s phase=tencent batch=%d symbols=%d committedCheckpoints=%d instrumentWrites=%d seconds=%.3f",
+                        job["job_id"], number, len(wave), len(wave), len(wave), monotonic() - batch_started)
         results = [entry for _, entry in sorted(self.store.progress(job).items())]
         coverage = [{key: value for key, value in entry["coverage"].items() if key != "observedDates"}
                     for entry in results]
@@ -921,8 +926,13 @@ class QuantResearch:
                                    "verifiedCount": 0, "insufficientDataCount": len(universe),
                                    "reasons": [calendar_reason]}, {"coverage": coverage}
 
+        rank_started = monotonic()
+        LOGGER.info("量化研究阶段开始 jobId=%s phase=rank symbols=%d tradingDays=%d",
+                    quant_job_id.get(), len(universe), len(dates))
         result, coverage, verified_count, lineage = self._ranked_signals(
             universe, dates, cutoff, snapshot, lifecycle=coverage_version is not None, strategy=strategy)
+        LOGGER.info("量化研究阶段完成 jobId=%s phase=rank verified=%d evidence=%d seconds=%.3f",
+                    quant_job_id.get(), verified_count, len(lineage), monotonic() - rank_started)
         ids = [revision.revision_id, *(value.revision_id for value in calendar), *lineage]
         identities = [(item.asset_type, item.symbol, item.group, item.benchmark) for item in universe]
         version = digest([ids, identities] if coverage_version is None else [ids, identities, coverage_version])
@@ -1217,7 +1227,11 @@ class QuantResearch:
         evidence_ids = [universe_revision_id] if universe_revision_id is not None else []
         earliest = []
         for phase in PHASES:
+            phase_started = monotonic()
+            LOGGER.info("量化回测阶段开始 jobId=%s phase=%s symbols=%d", quant_job_id.get(), phase, len(universe))
             outcome, references, from_date = self._simulation_phase(parameters, phase, universe, requested)
+            LOGGER.info("量化回测阶段完成 jobId=%s phase=%s status=%s evidence=%d seconds=%.3f",
+                        quant_job_id.get(), phase, outcome["status"], len(references), monotonic() - phase_started)
             if from_date:
                 earliest.append(from_date)
             if references:

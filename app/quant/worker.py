@@ -7,12 +7,14 @@ import threading
 from time import monotonic
 from uuid import NAMESPACE_URL, uuid5
 
+from pymysql.err import MySQLError
 from redis.exceptions import ConnectionError as RedisConnectionError, RedisError, TimeoutError as RedisTimeoutError
 
 from app.calendar.service import CalendarService
 from app.quant.history import SHANGHAI
 from app.quant.insights import DeepSeekInsights, InsightError, prepare_insight
 from app.quant.lease import CollectionLease, is_market_collection, mysql_connection_failure
+from app.quant.observability import log_job
 from app.quant.pool import Instrument
 from app.quant.requests import parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
@@ -22,6 +24,7 @@ from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, qu
 LOGGER = logging.getLogger(__name__)
 SYSTEM = "SYSTEM"
 QUEUE_POLL_SECONDS = 2
+MAINTENANCE_INTERVAL = 60
 
 
 def system_id(operation: str, date: str) -> str:
@@ -48,12 +51,14 @@ def _collection_retry_reason(exc: Exception) -> str | None:
 class QuantWorker:
     """处理按需及系统任务，停机时已领取任务由租约恢复。"""
 
-    def __init__(self, settings, store, research, redis_client, *, insight=None):
+    def __init__(self, settings, store, research, redis_client, *, insight=None, maintenance_lock=None):
         self.settings, self.store, self.research = settings, store, research
         self.calendar = CalendarService(redis_client, None)
         self.insight = insight or DeepSeekInsights(settings)
         self.stopped = threading.Event()
         self.schedule_stopped = threading.Event()
+        self.maintenance_lock = maintenance_lock if maintenance_lock is not None else threading.Lock()
+        self._next_prune = 0.0
         self._thread = None
         self._scheduler = None
 
@@ -86,32 +91,62 @@ class QuantWorker:
     def _schedule(self) -> None:
         while not self.schedule_stopped.is_set():
             try:
-                now = datetime.now(SHANGHAI)
-                self.schedule_once(now)
-                boundary = three_year_boundary(now.date())
-                while not self.schedule_stopped.is_set() and self.store.prune(boundary):
-                    pass
+                self.schedule_once(datetime.now(SHANGHAI))
+            except MySQLError:
+                pass  # 存储层已按阶段汇总。
             except Exception as exc:
-                LOGGER.warning("量化调度或留存清理失败 type=%s", type(exc).__name__)
-            self.schedule_stopped.wait(60)
+                LOGGER.warning("量化自动入队失败 type=%s", type(exc).__name__)
+            self.schedule_stopped.wait(MAINTENANCE_INTERVAL)
+
+    def _prune_when_idle(self) -> bool:
+        started = monotonic()
+        if started < self._next_prune or self.stopped.is_set():
+            return False
+        self._next_prune = started + MAINTENANCE_INTERVAL
+        if not self.maintenance_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.store.has_active_jobs(include_fundamentals=True):
+                return False
+            boundary = three_year_boundary(datetime.now(SHANGHAI).date())
+            result = self.store.prune(boundary)
+            LOGGER.info("量化留存批次 stage=%s candidates=%d deleted=%d seconds=%.3f",
+                        result.stage, result.candidates, result.deleted, monotonic() - started)
+            return True
+        finally:
+            self.maintenance_lock.release()
 
     def _run(self) -> None:
         while not self.stopped.is_set():
             try:
                 job = self.store.claim()
                 if job:
+                    log_job("领取", job, "RUNNING")
                     self.execute(job)
                     continue
+                if self._prune_when_idle():
+                    continue
+            except MySQLError:
+                pass
             except Exception as exc:
-                LOGGER.warning("量化后台任务不可用 type=%s", type(exc).__name__)
+                LOGGER.warning("量化后台循环失败 type=%s", type(exc).__name__)
             self.stopped.wait(QUEUE_POLL_SECONDS)
 
     def execute(self, job: dict) -> None:
         """在独立续租周期内执行并以当前租约作提交保护。"""
-        if is_market_collection(job):
-            self._execute_collection(job)
-            return
         started = monotonic()
+        trace = quant_job_id.set(job["job_id"])
+        log_job("开始", job, "RUNNING")
+        status = "ERROR"
+        try:
+            status = self._execute_collection(job) if is_market_collection(job) else self._execute_standard(job)
+        except LeaseLostError:
+            status = "LEASE_LOST"
+        finally:
+            quant_job_id.reset(trace)
+            log_job("结束", job, status, seconds=monotonic() - started)
+
+    def _execute_standard(self, job: dict) -> str:
         stop_renewal = threading.Event()
 
         def renew() -> None:
@@ -121,46 +156,42 @@ class QuantWorker:
                 try:
                     if not self.store.renew(job):
                         return
+                except MySQLError:
+                    pass
                 except Exception as exc:
                     LOGGER.warning("量化任务续租暂不可用 jobId=%s type=%s", job["job_id"], type(exc).__name__)
 
         keeper = threading.Thread(target=renew, name="quant-lease", daemon=True)
         keeper.start()
-        trace = quant_job_id.set(job["job_id"])
         try:
             try:
                 quality, result, rows, followup = self._perform(job)
-            except (InsightError, MarketDataDeadlockError) as exc:
-                if not self.stopped.is_set():
-                    self.store.finish(job, None, None, {}, error=str(exc))
-            except ValueError as exc:
-                if not self.stopped.is_set():
-                    self.store.finish(job, None, None, {}, error=str(exc)[:255])
             except LeaseLostError:
                 raise
+            except (InsightError, MarketDataDeadlockError, ValueError) as exc:
+                error = str(exc)[:255] if isinstance(exc, ValueError) else str(exc)
             except Exception as exc:
-                LOGGER.warning("量化任务失败 jobId=%s type=%s", job["job_id"], type(exc).__name__)
-                if not self.stopped.is_set():
-                    self.store.finish(job, None, None, {}, error="量化数据或计算服务暂不可用")
+                if not isinstance(exc, MySQLError):
+                    LOGGER.warning("量化计算失败 jobId=%s type=%s", job["job_id"], type(exc).__name__)
+                error = "量化数据或计算服务暂不可用"
             else:
-                if not self.stopped.is_set():
-                    self.store.finish(job, quality, result, rows, followup=followup)
-        except LeaseLostError:
-            LOGGER.info("量化任务已换领 jobId=%s", job["job_id"])
+                if self.stopped.is_set():
+                    return "STOPPED"
+                self.store.finish(job, quality, result, rows, followup=followup)
+                return "SUCCEEDED"
+            if self.stopped.is_set():
+                return "STOPPED"
+            self.store.finish(job, None, None, {}, error=error)
+            return "FAILED"
         finally:
-            quant_job_id.reset(trace)
             stop_renewal.set()
             keeper.join(timeout=1)
-            LOGGER.info("量化任务执行结束 jobId=%s kind=%s historyBackfill=%s seconds=%.2f", job["job_id"],
-                        job.get("kind"), job.get("parameters", {}).get("historyBackfill"), monotonic() - started)
 
-    def _execute_collection(self, job: dict) -> None:
-        started = monotonic()
+    def _execute_collection(self, job: dict) -> str:
         job = dict(job)
         with CollectionLease(self.store, job, self.stopped) as lease:
             job["lease_check"] = lease.check
             attempt = source_attempt_check.set(lease.check)
-            trace = quant_job_id.set(job["job_id"])
             try:
                 lease.check()
                 try:
@@ -176,41 +207,36 @@ class QuantWorker:
                         error = f"量化采集 Redis 源控制失败（{type(exc).__name__}）"
                     else:
                         error = "量化数据或计算服务暂不可用"
-                    LOGGER.warning("量化采集失败 jobId=%s type=%s", job["job_id"], type(exc).__name__)
+                    if not isinstance(exc, MySQLError):
+                        LOGGER.warning("量化采集失败 jobId=%s type=%s", job["job_id"], type(exc).__name__)
                     self.store.finish(job, None, None, {}, error=error)
+                    return "FAILED"
                 else:
                     self.store.finish(job, quality, result, rows, followup=followup)
-            except LeaseLostError:
-                LOGGER.info("量化采集执行已停止 jobId=%s retryCount=%d reason=LEASE_LOST",
-                            job["job_id"], job["retry_count"])
+                    return "SUCCEEDED"
             except Exception as exc:
                 reason = _collection_retry_reason(exc)
                 if reason is None:
                     raise
-                self._retry_collection(job, reason, minimum_delay=getattr(exc, "entry_retry_min_delay", 0))
+                return self._retry_collection(job, reason, minimum_delay=getattr(exc, "entry_retry_min_delay", 0))
             finally:
                 source_attempt_check.reset(attempt)
-                quant_job_id.reset(trace)
-                LOGGER.info("量化任务执行结束 jobId=%s kind=COLLECT historyBackfill=%s retryCount=%d seconds=%.2f",
-                            job["job_id"], job["parameters"].get("historyBackfill"), job["retry_count"],
-                            monotonic() - started)
 
-    def _retry_collection(self, job: dict, reason: str, *, minimum_delay: int) -> None:
+    def _retry_collection(self, job: dict, reason: str, *, minimum_delay: int) -> str:
         try:
             count, retry_at = self.store.retry_collection(job, reason, minimum_delay=minimum_delay)
         except LeaseLostError:
-            LOGGER.info("量化采集无法重新入队 jobId=%s reason=LEASE_LOST", job["job_id"])
+            return "LEASE_LOST"
         except Exception as exc:
-            LOGGER.warning("量化采集重试状态写入失败 jobId=%s type=%s reason=%s",
-                           job["job_id"], type(exc).__name__, reason)
             if not mysql_connection_failure(exc):
                 raise
-        else:
-            if retry_at is None:
-                LOGGER.warning("量化采集重试耗尽 jobId=%s retryCount=%d reason=%s", job["job_id"], count, reason)
-            else:
-                LOGGER.warning("量化采集已重新入队 jobId=%s retryCount=%d retryAtUtc=%s reason=%s",
-                               job["job_id"], count, retry_at.isoformat(), reason)
+            return "LEASE_RECOVERY_PENDING"
+        if retry_at is None:
+            LOGGER.warning("量化采集重试耗尽 jobId=%s retryCount=%d reason=%s", job["job_id"], count, reason)
+            return "FAILED"
+        LOGGER.warning("量化采集已重新入队 jobId=%s retryCount=%d retryAtUtc=%s reason=%s",
+                       job["job_id"], count, retry_at.isoformat(), reason)
+        return "RETRY_QUEUED"
 
     def _perform(self, job):
         parameters, kind = job["parameters"], job["kind"]
