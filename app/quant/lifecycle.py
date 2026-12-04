@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
 import logging
+from threading import Lock
 
 from app.calendar.service import AkShareCalendarSource
 from app.core.config import Settings
@@ -10,6 +11,7 @@ from app.core.logging import log_failure
 from app.providers.akshare_fundamentals import AkShareFundamentalProvider
 from app.providers.akshare_quant import AkShareQuantProvider
 from app.providers.exchange_quant_universe import ExchangeQuantUniverseProvider
+from app.quant.backtest import configure_engine_logging
 from app.quant.fundamental_store import FundamentalStore
 from app.quant.fundamental_worker import FundamentalWorker
 from app.quant.research import QuantResearch
@@ -35,6 +37,7 @@ async def quant_lifecycle(settings: Settings, store: MySQLStore | None):
     cleanup = ExitStack()
     try:
         if store is not None:
+            configure_engine_logging()
             source_url = settings.redis_url.get_secret_value()
             timeout = settings.source_timeout_seconds
             executor = SourceExecutor(source_url, timeout, business="quant")
@@ -49,7 +52,8 @@ async def quant_lifecycle(settings: Settings, store: MySQLStore | None):
             worker_store = store.for_background_worker()
             cleanup.callback(_stop, "quant-mysql-pool", worker_store.close)
             research = QuantResearch(worker_store, provider, daily_universe=universe)
-            worker = QuantWorker(settings, worker_store, research, client)
+            maintenance_lock = Lock()
+            worker = QuantWorker(settings, worker_store, research, client, maintenance_lock=maintenance_lock)
             executor.parent_cancel = calendar_executor.parent_cancel = worker.stopped
             cleanup.callback(_stop, "quant-worker", worker.stop)
             worker.start()
@@ -57,8 +61,8 @@ async def quant_lifecycle(settings: Settings, store: MySQLStore | None):
             fundamental_executor = SourceExecutor(source_url, timeout, client=client,
                                                   lane="fundamentals", business="quant")
             cleanup.callback(_stop, "quant-fundamental-source", fundamental_executor.stop)
-            fundamentals = FundamentalWorker(FundamentalStore(store),
-                AkShareFundamentalProvider(timeout, fundamental_executor))
+            fundamentals = FundamentalWorker(FundamentalStore(worker_store),
+                AkShareFundamentalProvider(timeout, fundamental_executor), maintenance_lock=maintenance_lock)
             fundamental_executor.parent_cancel = fundamentals.stopped
             cleanup.callback(_stop, "quant-fundamental-worker", fundamentals.stop)
             fundamentals.start()

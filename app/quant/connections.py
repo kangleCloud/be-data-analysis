@@ -12,7 +12,7 @@ IDLE_CHECK_SECONDS = 30
 
 
 class BusinessConnections:
-    """为量化执行和调度线程提供至多两条业务连接。"""
+    """量化后台共享至多两条业务连接。"""
 
     def __init__(self, connect: Callable[[], Any]) -> None:
         self._connect = connect

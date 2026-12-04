@@ -4,7 +4,7 @@ import logging
 import threading
 from time import monotonic
 
-from pymysql.err import OperationalError
+from pymysql.err import MySQLError, OperationalError
 
 LOGGER = logging.getLogger(__name__)
 LEASE_SECONDS = 60
@@ -65,7 +65,8 @@ class CollectionLease:
             try:
                 owned = self.store.renew_collection(self.job)
             except Exception as exc:
-                LOGGER.warning("量化采集续租失败 jobId=%s type=%s", self.job["job_id"], type(exc).__name__)
+                if not isinstance(exc, MySQLError):
+                    LOGGER.warning("量化采集续租失败 jobId=%s type=%s", self.job["job_id"], type(exc).__name__)
                 lock_conflict = isinstance(exc, OperationalError) and exc.args and exc.args[0] in (1205, 1213)
                 if not (mysql_connection_failure(exc) or lock_conflict):
                     self.lost.set()

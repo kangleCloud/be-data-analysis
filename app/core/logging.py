@@ -13,7 +13,8 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 class ShanghaiFormatter(logging.Formatter):
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
-        return datetime.fromtimestamp(record.created, SHANGHAI).isoformat(timespec="milliseconds")
+        timestamp = datetime.fromtimestamp(record.created, SHANGHAI)
+        return f"{timestamp:%Y-%m-%d %H:%M:%S}.{timestamp.microsecond // 1000:03d} {timestamp:%:z}"
 
 
 def configure_logging(level: str, task: str) -> None:
