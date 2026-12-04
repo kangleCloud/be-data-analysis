@@ -84,6 +84,8 @@ def create_jobs_router(
         x_collection_mode: str | None = Header(default=None, alias="X-Collection-Mode"),
     ) -> JSONResponse:
         authorize(x_internal_token)
+        if kind != "calendar" and not settings.monitor_enabled:
+            raise HTTPException(status_code=503, detail="监控业务已关闭")
         mode = collection_mode(x_collection_mode)
         started_at = _now()
         try:

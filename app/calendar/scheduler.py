@@ -4,6 +4,8 @@ import asyncio
 import logging
 import threading
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -16,6 +18,23 @@ from app.runtime.gates import collection_entry
 
 LOGGER = logging.getLogger(__name__)
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+@asynccontextmanager
+async def calendar_lifecycle(settings: Settings) -> AsyncIterator[None]:
+    """管理共享交易日历调度和停机回收。"""
+    async def run() -> None:
+        try:
+            await run_calendar_scheduler(settings)
+        except Exception as exc:
+            log_failure(LOGGER, "calendar-scheduler", exc)
+
+    task = asyncio.create_task(run(), name="calendar-scheduler")
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def next_monthly_slot(after: datetime) -> datetime:

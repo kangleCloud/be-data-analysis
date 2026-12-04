@@ -10,7 +10,7 @@ from contextlib import closing
 from zoneinfo import ZoneInfo
 
 import redis
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
 from app.core.config import Settings
@@ -58,14 +58,20 @@ def create_monitor_router(
     xq_factory: Callable[[], Any] | None = None,
     redis_factory: Callable[[], Any] | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/internal/stock-monitor/v1", tags=["个股监控内部接口"])
-
-    def authorize(token: str | None) -> None:
+    def authorize(token: str | None = Header(default=None, alias="X-Internal-Token")) -> None:
         expected = settings.stock_monitor_internal_token.get_secret_value()
         if not expected:
             raise HTTPException(status_code=503, detail="内部接口令牌未配置")
         if token is None or not hmac.compare_digest(token, expected):
             raise HTTPException(status_code=401, detail="内部接口认证失败")
+        if not settings.monitor_enabled:
+            raise HTTPException(status_code=503, detail="监控业务已关闭")
+
+    router = APIRouter(
+        prefix="/internal/stock-monitor/v1",
+        tags=["个股监控内部接口"],
+        dependencies=[Depends(authorize)],
+    )
 
     def new_store() -> MonitorStore:
         client = redis_factory() if redis_factory else redis.Redis.from_url(
@@ -78,10 +84,8 @@ def create_monitor_router(
 
     @router.post("/exchange-dictionary", summary="同步交易所 A 股字典")
     def exchange_dictionary(
-        x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
         x_collection_mode: str | None = Header(default=None, alias="X-Collection-Mode"),
     ) -> dict[str, Any]:
-        authorize(x_internal_token)
         mode = collection_mode(x_collection_mode)
         started = time.monotonic()
         store = None
@@ -119,10 +123,8 @@ def create_monitor_router(
     @router.post("/profiles", summary="刷新已监控股票雪球资料")
     def profiles(
         request: ProfileRequest,
-        x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
         x_collection_mode: str | None = Header(default=None, alias="X-Collection-Mode"),
     ) -> dict[str, Any]:
-        authorize(x_internal_token)
         mode = collection_mode(x_collection_mode)
         if not settings.stock_monitor_xq_enabled:
             raise HTTPException(status_code=503, detail="雪球生产采集已关闭")

@@ -4,7 +4,9 @@
 
 Python 负责行情采集、MySQL 入库、日频因子、回测、任务持久化及 DeepSeek。Java 通过内部接口传递已认证账号并展示结果。Redis 继续负责共享日历、来源执行配额、冷却和限频。日线以 AKShare 新浪为主，沪深主板不复权日线的缺口可由腾讯证券补采。回测由 AKQuant 执行。
 
-使用 Python 3.12、AKShare 1.20.70、AKQuant 0.4.7 及 MySQL 8.0 以上。部署前在独立研究库执行 `sql/quant_research.sql`，为 Python 配置该库读写权限。数据库启用 MySQL 的默认 `caching_sha2_password` 时由 PyMySQL 的 RSA 依赖支持。真实 MySQL 密码和 DeepSeek Key 放私有 `.env.dev` 或 `.env.prod`。配置样例见 `.env.example`。没有设置 `QUANT_MYSQL_HOST` 时，量化 v2 返回未配置，不影响其他采集任务。
+使用 Python 3.12、AKShare 1.20.70、AKQuant 0.4.7 及 MySQL 8.0 以上。部署前在独立研究库执行 `sql/quant_research.sql`，为 Python 配置该库读写权限。数据库启用 MySQL 的默认 `caching_sha2_password` 时由 PyMySQL 的 RSA 依赖支持。真实 MySQL 密码和 DeepSeek Key 放私有 `.env.dev` 或 `.env.prod`。配置样例见 `.env.example`。量化开启但未设置 `QUANT_MYSQL_HOST` 时，依赖研究库的接口返回未配置。
+
+`QUANT_ENABLED=false` 会关闭量化后台、全部量化内部接口和量化 CLI。仅补跑量化的配置和启动方式见 [本地仅启动量化补跑](../../README.md#本地仅启动量化补跑)。
 
 日常采集和研究不再依赖逐只配置的证券池。每个交易日收盘后按交易所公开资料生成沪深主板 A 股名单，统一使用 `MAIN` 比较组和 `sh000300` 基准，并保存带来源和可见时间的当日证券状态。科创板、创业板和北交所标的由交易所清单及板块字段排除；ST、*ST、退市整理和停牌标的记录排除原因，资料缺失或冲突时标记待核验，同批证据完整的标的仍可参评。历史日期的整组研究使用当时已冻结的证券池；没有归档池时返回证据缺口。单只补采按代码发起。
 

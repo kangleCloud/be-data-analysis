@@ -33,14 +33,18 @@ def main() -> int:
         print(render_sources(as_json=args.json))
         return 0
 
-    import redis
-    import uvicorn
     from app.core.config import get_settings
     from app.core.logging import configure_logging, log_failure, server_log_config
-    from app.runtime.workflows import run_calendar, run_etf, run_market, run_monitor
 
     settings = get_settings()
     configure_logging(settings.service_log_level, args.command)
+
+    if not settings.monitor_enabled and args.command in {"collect", "monitor-sample", "etf-collect"}:
+        LOGGER.error("%s 未执行，监控业务已关闭（MONITOR_ENABLED=false）", args.command)
+        return 1
+    if not settings.quant_enabled and args.command in {"quant-import-evidence", "quant-backfill-security-names"}:
+        LOGGER.error("%s 未执行，量化业务已关闭（QUANT_ENABLED=false）", args.command)
+        return 1
 
     if args.command == "quant-backfill-security-names":
         return _backfill_quant_security_names(settings, args)
@@ -67,6 +71,8 @@ def main() -> int:
         return 0
 
     if args.command == "serve":
+        import uvicorn
+
         uvicorn.run(
             "app.main:app", host=settings.service_host,
             port=settings.service_port, log_level=settings.service_log_level,
@@ -78,6 +84,9 @@ def main() -> int:
     if args.command == "monitor-sample" and not settings.stock_monitor_xq_enabled:
         LOGGER.info("雪球生产采集已关闭，跳过个股采样")
         return 0
+
+    import redis
+    from app.runtime.workflows import run_calendar, run_etf, run_market, run_monitor
 
     started = time.monotonic()
     client = None
