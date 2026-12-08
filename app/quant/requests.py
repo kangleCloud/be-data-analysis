@@ -15,6 +15,8 @@ STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")
 SECTIONS = ("coverage", "candidates", "factors", "orders", "trades", "equity", "marketData", "evidence")
 PHASES = ("sampleIn", "validation", "sampleOut")
 COSTS = ("buyCommission", "sellCommission", "sellTax", "slippage", "minCommission")
+OVERNIGHT_DAILY = "overnightDaily"
+OVERNIGHT_COSTS = ("buyCommission", "sellCommission", "sellTax", "slippagePerShare", "minCommission")
 PERIODS = (1, 5, 15, 30, 60)
 AUDIT_STATUSES = ("COVERED", "EXEMPT", "GAP", "UNVERIFIED", "RISK")
 
@@ -78,6 +80,19 @@ def coverage_audit_for(asset_type: str, group: str | None, day: str,
     if status is not None and status not in AUDIT_STATUSES:
         raise ValueError("对账状态无效")
     return scope["assetType"], scope["group"], bounded_date(day, now), status
+
+
+def _costs(values: Any, fields: tuple[str, ...]) -> dict[str, float]:
+    if not isinstance(values, dict):
+        raise ValueError("必须明确交易成本")
+    costs = {}
+    for key in fields:
+        value = values.get(key)
+        if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                or key not in ("minCommission", "slippagePerShare") and value >= 1):
+            raise ValueError("交易成本参数无效")
+        costs[key] = float(value)
+    return costs
 
 
 def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> dict:
@@ -158,6 +173,14 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
         if asset_type != "STOCK" or strategy not in STRATEGIES:
             raise ValueError("回测仅支持沪深主板股票和单一策略")
         result = {**_scope(asset_type, parameters.get("group")), "strategy": strategy}
+        if parameters.get("mode") == OVERNIGHT_DAILY:
+            if strategy != "short" or any(key in parameters for key in (*PHASES, "sourceJobId", "symbols")):
+                raise ValueError("单区间日线模拟仅支持全部短期候选和一个日期区间")
+            start, end = _range(parameters.get("dateRange"), now)
+            return {**result, "mode": OVERNIGHT_DAILY, "dateRange": {"startDate": start, "endDate": end},
+                    "costs": _costs(parameters.get("costs"), OVERNIGHT_COSTS)}
+        if "mode" in parameters:
+            raise ValueError("回测模式无效")
         source_selected = "sourceJobId" in parameters
         if source_selected == ("symbols" in parameters):
             raise ValueError("必须选择已归档的研究任务或自行选择证券")
@@ -178,16 +201,7 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
             if last is not None and start <= last:
                 raise ValueError("样本内、验证和样本外区间必须按时间递进且不重叠")
             result[phase], last = {"startDate": start, "endDate": end}, end
-        costs = parameters.get("costs")
-        if not isinstance(costs, dict):
-            raise ValueError("必须明确交易成本")
-        result["costs"] = {}
-        for key in COSTS:
-            value = costs.get(key)
-            if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
-                    or key != "minCommission" and value >= 1):
-                raise ValueError("交易成本参数无效")
-            result["costs"][key] = float(value)
+        result["costs"] = _costs(parameters.get("costs"), COSTS)
         return result
     result = {"resultJobId": uuid_text(parameters.get("resultJobId"))}
     if parameters.get("symbol") is not None:
