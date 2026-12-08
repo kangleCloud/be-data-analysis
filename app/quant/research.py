@@ -17,10 +17,14 @@ from app.quant.history import (
 from app.quant.pool import Instrument
 from app.quant.requests import PHASES, STRATEGIES
 from app.quant.lease import LeaseLostError
+from app.quant.nightly_retry import (
+    FAILURE_MESSAGES, NightlyDataPending, benchmark_slots, can_retry, issue_ready,
+    nightly_data_job, reference_retry_at, source_issue,
+)
 from app.quant.security_names import snapshot_security_names
 from app.quant.store import PinnedSeries, digest, three_year_boundary, universe_key
 from app.quant.strategy import ResearchStrategy
-from app.quant.universe import UniverseSnapshot
+from app.quant.universe import STOCK_BENCHMARK, UniverseSnapshot
 from app.runtime.source_execution import SourceBusyError, SourceControlError, check_source_attempt, completed, quant_job_id, source_batch
 
 LOGGER = logging.getLogger(__name__)
@@ -55,6 +59,7 @@ class _DailyWork:
     fallback: dict[str, StockDay] = field(default_factory=dict)
     stock_expected: list[str] | None = None
     stock_unverified: set[str] = field(default_factory=set)
+    benchmark_retry: dict | None = None
 
     def add_gap(self, reason: str, *, status: str = "LIMITED") -> None:
         if self.coverage["status"] != "UNAVAILABLE":
@@ -256,8 +261,13 @@ class QuantResearch:
             if revision is None:
                 cutoff = now if day == now.date().isoformat() else _signal(day, now)
                 revision = self.universe_revision(asset_type, group, day, cutoff)
-            if revision is None and self.daily_universe is not None and day == now.date().isoformat():
-                snapshot = self.daily_universe.discover(asset_type, day, group)
+            if revision is None and self.daily_universe is not None:
+                if nightly_data_job(job):
+                    snapshot = self._nightly_reference(job, asset_type, group, day)
+                elif day == now.date().isoformat():
+                    snapshot = self.daily_universe.discover(asset_type, day, group)
+                else:
+                    return None, None
                 if not snapshot.instruments:
                     return None, snapshot
                 [revision_id] = self.store.save_series(
@@ -267,6 +277,27 @@ class QuantResearch:
                 revision = self.universe_revision(asset_type, group, day, datetime.now(SHANGHAI),
                                                   revision_id=revision_id)
         return revision, _restore_snapshot(revision) if revision else None
+
+    def _nightly_reference(self, job: dict, asset_type: str, group: str, day: str) -> UniverseSnapshot:
+        state = self.store.nightly_retry_state(job["job_id"])
+        evidence = state.setdefault("referenceEvidence", {})
+        now = datetime.now(SHANGHAI)
+        if now.date().isoformat() == day:
+            attempted = self.daily_universe.collect_reference(asset_type, day, group, evidence)
+            now = datetime.now(SHANGHAI)
+            if attempted and "referenceFailedAt" in state:
+                state["referenceRetries"] = state.get("referenceRetries", 0) + 1
+                LOGGER.info("量化参考资料已复查 jobId=%s date=%s dataRetries=%d",
+                            job["job_id"], day, state["referenceRetries"])
+            pending = {key: entry for key, entry in evidence.items()
+                       if "issue" in entry and can_retry(entry["issue"])}
+            if pending and now.date().isoformat() == day:
+                first = state.setdefault("referenceFailedAt", min(entry["observedAt"] for entry in pending.values()))
+                retry_at = reference_retry_at(datetime.fromisoformat(first), now,
+                                              [entry["issue"] for entry in pending.values()])
+                if retry_at is not None:
+                    raise NightlyDataPending("reference", retry_at, state)
+        return self.daily_universe.reference_snapshot(day, evidence, describe_failures=True)
 
     def collect(self, job: dict) -> tuple[str, dict, dict]:
         """采集原始行情并保存版本。FILL_GAPS 仅补采缺口，RECHECK 按显式区间重比。"""
@@ -466,6 +497,11 @@ class QuantResearch:
             reasons.append("本次未取得可保存的日线")
         elif any(row["status"] in ("LIMITED", "UNAVAILABLE") for row in coverage):
             reasons.append("部分标的存在行情、复权或资格证据缺口")
+        if nightly_data_job(job):
+            for row in coverage:
+                if row["assetType"] == "INDEX" and row.get("missingDates"):
+                    reasons.append(f"沪深300基准日线缺少 {len(row['missingDates'])} 个交易日"
+                                   f"（{row['reason']}）")
         result = self._daily_summary(mode, start, end, scope, coverage, refs, reasons)
         if revision is not None:
             result["universeRevisionId"] = revision.revision_id
@@ -476,6 +512,7 @@ class QuantResearch:
     def _collect_daily_phases(self, job, instruments, snapshot, listings, dates, start, end,
                               complete, recheck, nightly):
         sina_workers = SINA_WORKERS if nightly or recheck else BACKFILL_SINA_WORKERS
+        retry_benchmark = nightly_data_job(job)
         check_source_attempt()
         checkpoints = self.store.progress(job)
         if checkpoints or job.get("retry_count"):
@@ -533,8 +570,11 @@ class QuantResearch:
                     if not needed:
                         row.update(reason=row["reason"] or "已有日线覆盖，已保留",
                                    startDate=expected[0], endDate=expected[-1])
-                    work.append(_DailyWork(index, instrument, row, missing=needed, refs=tuple(reference_ids),
-                                           stock_expected=needed))
+                    item = _DailyWork(index, instrument, row, missing=needed, refs=tuple(reference_ids),
+                                      stock_expected=needed)
+                    if retry_benchmark and key == ("INDEX", STOCK_BENCHMARK):
+                        item.benchmark_retry = {"slot": -1, "count": 0, "issue": None}
+                    work.append(item)
             self.store.save_progress(job, ready)
             if work:
                 stocks = [item.instrument.symbol for item in work if item.instrument.asset_type == "STOCK"]
@@ -570,10 +610,83 @@ class QuantResearch:
                 self._save_daily_work(job, item, phase="tencent")
             LOGGER.info("量化日线批次 jobId=%s phase=tencent batch=%d symbols=%d committedCheckpoints=%d instrumentWrites=%d seconds=%.3f",
                         job["job_id"], number, len(wave), len(wave), len(wave), monotonic() - batch_started)
-        results = [entry for _, entry in sorted(self.store.progress(job).items())]
+        checkpoints = self.store.progress(job)
+        if retry_benchmark and dates:
+            for index, item in enumerate(instruments):
+                if (item.asset_type, item.symbol) == ("INDEX", STOCK_BENCHMARK) and index in checkpoints:
+                    checkpoints[index] = self._complete_nightly_benchmark(job, index, item, dates, checkpoints[index])
+                    break
+        results = [entry for _, entry in sorted(checkpoints.items())]
         coverage = [{key: value for key, value in entry["coverage"].items() if key != "observedDates"}
                     for entry in results]
         return coverage, [ref for entry in results for ref in entry["refs"]]
+
+    def _complete_nightly_benchmark(self, job: dict, index: int, instrument: Instrument,
+                                   dates: list[str], checkpoint: dict) -> dict:
+        """股票断点全部保存后，仅复查基准仍缺失的日线。"""
+        day = dates[-1]
+        now = datetime.now(SHANGHAI)
+
+        def available(at: datetime) -> dict[str, int]:
+            return {bar.trade_date: bar.revision_id for bar in self.store.series(
+                "DAILY", "INDEX", instrument.symbol, dates[0], day, at)
+                    if isinstance(bar.body, dict) and bar.body.get("time") == bar.trade_date}
+
+        def outcome(saved: dict, bars: dict[str, int], issue: dict) -> dict:
+            missing_dates = [date for date in dates if date not in bars]
+            row = {**saved["coverage"], "missingDates": missing_dates, "remainingGapCount": len(missing_dates)}
+            refs = list(dict.fromkeys([*saved["refs"], *(bars[date] for date in dates if date in bars)]))
+            row["dataVersion"] = digest(refs)
+            if missing_dates:
+                failure = FAILURE_MESSAGES[issue["code"]]
+                row.update(status="LIMITED" if bars else "UNAVAILABLE", reason=failure, sinaFailure=failure)
+            else:
+                row.update(status="AVAILABLE", reason=None)
+                row.pop("sinaFailure", None)
+            return {**saved, "coverage": row, "refs": refs}
+
+        bars = available(now)
+        missing = [date for date in dates if date not in bars]
+        fallback = {"code": "MISSING_TRADE_DATE"}
+        retry = checkpoint.get("benchmarkRetry", {"slot": -1, "count": 0, "issue": None})
+        issue = retry["issue"] or fallback
+        if not missing or now.date().isoformat() != day or not can_retry(issue):
+            return outcome(checkpoint, bars, issue)
+
+        slots = benchmark_slots(day)
+        done = retry["slot"]
+        due = max((number for number, slot in enumerate(slots) if number > done and slot <= now), default=-1)
+        if due != -1 and issue_ready(issue, now):
+            old = checkpoint["coverage"]
+            row = _coverage(instrument, "AVAILABLE", reason=None, rowCount=0, missingDates=missing,
+                            remainingGapCount=len(missing), expectedTradingDays=len(dates), exemptTradingDays=0)
+            retry_count = retry["count"] + 1
+            item = _DailyWork(index, instrument, row, missing=missing, refs=tuple(checkpoint["refs"]),
+                              benchmark_retry={"slot": due, "count": retry_count, "issue": None})
+            check_source_attempt()
+            self._load_sina_wave([item], day, workers=SINA_WORKERS)
+            row["rowCount"] += old.get("rowCount", 0)
+            starts = [value for value in (old.get("startDate"), row.get("startDate")) if value]
+            ends = [value for value in (old.get("endDate"), row.get("endDate")) if value]
+            row.update(startDate=min(starts, default=None), endDate=max(ends, default=None))
+            refs, saved_row = self._save_daily_work(job, item, phase="sina")
+            checkpoint = {"coverage": saved_row, "refs": refs, "benchmarkRetry": item.benchmark_retry}
+            now = datetime.now(SHANGHAI)
+            bars = available(now)
+            missing = [date for date in dates if date not in bars]
+            LOGGER.info("量化基准已复查 jobId=%s source=sina symbol=%s date=%s dataRetries=%d missingDates=%s",
+                        job["job_id"], instrument.symbol, day, retry_count, missing)
+            done = due
+            issue = item.benchmark_retry["issue"] or fallback
+
+        if missing and can_retry(issue) and now.date().isoformat() == day:
+            next_at = next((slot for number, slot in enumerate(slots)
+                            if number > done and now < slot and issue_ready(issue, slot)), None)
+            if next_at is not None:
+                LOGGER.info("量化基准待复查 jobId=%s source=sina symbol=%s date=%s category=%s missingDates=%s retryAt=%s",
+                            job["job_id"], instrument.symbol, day, issue["code"], missing, next_at.isoformat())
+                raise NightlyDataPending("benchmark", next_at, {})
+        return outcome(checkpoint, bars, issue)
 
     @staticmethod
     def _source_results(source, group, actions, workers, *, clock=None):
@@ -632,7 +745,8 @@ class QuantResearch:
                     if not item.primary:
                         item.coverage["sinaFailure"] = "新浪未返回可核验的日线"
                 else:
-                    rows = normalize_daily("INDEX", first, last, records)
+                    targets = set(item.missing) if item.benchmark_retry is not None else None
+                    rows = normalize_daily("INDEX", first, last, records, requested_dates=targets)
                     by_day = {row["time"]: row for row in rows}
                     requested = item.missing
                     payload = {day: by_day[day] for day in requested if day in by_day}
@@ -643,13 +757,23 @@ class QuantResearch:
                                          remainingGapCount=len(missing))
                     if missing:
                         item.add_gap("新浪基准日线未覆盖所选交易日", status="LIMITED" if payload else "UNAVAILABLE")
+                        if item.benchmark_retry is not None:
+                            item.benchmark_retry["issue"] = {"code": "MISSING_TRADE_DATE"}
             except SOURCE_ERRORS as exc:
                 reason = self._source_failure("新浪", exc)
+                if item.benchmark_retry is not None:
+                    issue = source_issue(exc, datetime.now(SHANGHAI))
+                    item.benchmark_retry["issue"] = issue
+                    reason = FAILURE_MESSAGES[issue["code"]]
                 item.coverage["sinaFailure"] = reason
                 if item.instrument.asset_type == "INDEX":
                     item.add_gap(reason, status="UNAVAILABLE")
                     item.coverage.update(missingDates=item.missing, remainingGapCount=len(item.missing))
-                LOGGER.warning("量化新浪日线未更新 symbol=%s type=%s", symbol, type(exc).__name__)
+                if item.benchmark_retry is None:
+                    LOGGER.warning("量化新浪日线未更新 symbol=%s type=%s", symbol, type(exc).__name__)
+                else:
+                    LOGGER.warning("量化基准日线未更新 jobId=%s source=sina symbol=%s date=%s category=%s missingDates=%s",
+                                   quant_job_id.get(), symbol, end, issue["code"], item.missing)
 
     @staticmethod
     def _source_failure(source, error):
@@ -780,11 +904,12 @@ class QuantResearch:
         stock_days = None
         if item.instrument.asset_type == "STOCK" and (item.stock_expected or item.primary or item.fallback):
             stock_days = item.primary, item.fallback, item.stock_expected or []
-        self.store.save_instrument(job, item.instrument.asset_type, item.instrument.symbol,
+        checkpoint = {"benchmark_retry": item.benchmark_retry} if item.benchmark_retry is not None else {}
+        return self.store.save_instrument(job, item.instrument.asset_type, item.instrument.symbol,
             item.captured or datetime.now(SHANGHAI), daily=item.daily, coverage=item.coverage,
             factors=factors, status=item.status, progress=item.index, previous_refs=item.refs,
             factor_observed=observed, stock_days=stock_days, stock_unverified=item.stock_unverified,
-            source_phase=phase)
+            source_phase=phase, **checkpoint)
 
     def _finish_sina_wave(self, job, wave, factor_end, *, workers: int):
         by_index = {item.index: item for item in wave}

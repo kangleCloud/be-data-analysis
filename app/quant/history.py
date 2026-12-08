@@ -24,6 +24,10 @@ class StockDay:
     observed: datetime
 
 
+class MissingDailyBars(ValueError):
+    """响应中没有请求区间内的日线。"""
+
+
 def date_text(value: Any) -> str:
     """读取严格 ISO 交易日期。"""
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
@@ -66,19 +70,25 @@ def _bar(row: dict, *, has_amount: bool, has_turnover: bool = False) -> dict:
     return values
 
 
-def normalize_daily(asset_type: str, start: str, end: str, records: Any) -> list[dict]:
+def normalize_daily(asset_type: str, start: str, end: str, records: Any, *,
+                    requested_dates: set[str] | None = None) -> list[dict]:
     """将新浪日线裁剪为请求范围并保留缺失字段。"""
     stock = asset_type == "STOCK"
     selected = {}
     for row in records:
-        stamp = date_text(str(row.get("date"))[:10])
+        if not isinstance(row, dict):
+            raise ValueError("日线记录格式无效")
+        stamp = str(row.get("date"))[:10]
+        if requested_dates is not None and stamp not in requested_dates:
+            continue
+        stamp = date_text(stamp)
         if not start <= stamp <= end:
             continue
         if stamp in selected:
             raise ValueError("行情时间重复")
         selected[stamp] = {"time": stamp, **_bar(row, has_amount=asset_type != "INDEX", has_turnover=stock)}
     if not selected:
-        raise ValueError("数据源在请求范围内未返回行情")
+        raise MissingDailyBars("数据源在请求范围内未返回行情")
     return [selected[key] for key in sorted(selected)]
 
 

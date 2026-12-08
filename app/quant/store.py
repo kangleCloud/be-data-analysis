@@ -739,6 +739,31 @@ class MySQLStore:
             row = cursor.fetchone()
             return row["retry_count"], row["retry_not_before"]
 
+    def nightly_retry_state(self, job_id: str) -> dict:
+        """读取关键资料的内部断点，不混入标的采集明细。"""
+        with self.cursor(stage="read_nightly_retry") as cursor:
+            cursor.execute("""SELECT body FROM quant_analysis_row
+                WHERE job_id=%s AND section='nightly_retry' AND row_index=0""", (job_id,))
+            row = cursor.fetchone()
+            return json.loads(row["body"]) if row is not None else {}
+
+    def defer_nightly_data(self, job: dict, retry_at: datetime, state: dict) -> None:
+        """原子保存数据复查断点并交还任务，保留基础设施重试计数。"""
+        with self.cursor(stage="defer_nightly_data") as cursor:
+            self._lock_owner(cursor, job)
+            body = canonical(state)
+            cursor.execute("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
+                VALUES (%s,'nightly_retry',0,%s) ON DUPLICATE KEY UPDATE body=%s""",
+                (job["job_id"], body, body))
+            self._check_collection_owner(cursor, job)
+            changed = cursor.execute("""UPDATE quant_analysis_job
+                SET status='QUEUED',worker_token=NULL,lease_until=NULL,retry_not_before=%s,
+                    error=NULL,update_time=UTC_TIMESTAMP(6)
+                WHERE job_id=%s AND worker_token=%s AND status='RUNNING' AND lease_until>UTC_TIMESTAMP(6)""",
+                (utc(retry_at), job["job_id"], job["worker_token"]))
+            if changed != 1:
+                raise LeaseLostError("量化采集任务租约已失效")
+
     def relinquish(self, job: dict) -> None:
         """有效领取者可将低优先级任务立即交回队列。"""
         with self.cursor(stage="relinquish") as cursor:
@@ -791,7 +816,8 @@ class MySQLStore:
         def write(cursor):
             if archive is not None:
                 archive(cursor)
-            cursor.execute("DELETE FROM quant_analysis_row WHERE job_id=%s AND section='progress'", (job["job_id"],))
+            cursor.execute("""DELETE FROM quant_analysis_row WHERE job_id=%s
+                AND section IN ('progress','nightly_retry')""", (job["job_id"],))
             named = [(section, index, row) for section in NAMED_SECTIONS
                      for index, row in enumerate(rows.get(section, ())) if row.get("symbol")]
             names = self._finish_security_names(cursor, job, result or {}, named) if named else {}
@@ -903,6 +929,7 @@ class MySQLStore:
                         stock_days: tuple[dict[str, StockDay], dict[str, StockDay], list[str]] | None = None,
                         stock_unverified: set[str] | None = None,
                         source_phase: str | None = None,
+                        benchmark_retry: dict | None = None,
                         ) -> tuple[list[int], dict]:
         """单只标的的日线、复权、状态与断点在同一事务写入，减少夜间数据库往返。"""
         def write(cursor):
@@ -930,6 +957,8 @@ class MySQLStore:
                 checkpoint = {"coverage": result, "refs": revision_ids}
                 if source_phase == "sina" and stock_days is not None and result.get("missingDates"):
                     checkpoint.update(pendingTencent=result["missingDates"], baseStatus=base_status, baseReason=base_reason)
+                if benchmark_retry is not None:
+                    checkpoint["benchmarkRetry"] = benchmark_retry
                 body = canonical(checkpoint)
                 cursor.execute("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
                     VALUES (%s,'progress',%s,%s) ON DUPLICATE KEY UPDATE body=%s""",

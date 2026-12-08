@@ -14,6 +14,7 @@ from app.calendar.service import CalendarService
 from app.quant.history import SHANGHAI
 from app.quant.insights import DeepSeekInsights, InsightError, prepare_insight
 from app.quant.lease import CollectionLease, is_market_collection, mysql_connection_failure
+from app.quant.nightly_retry import NightlyDataPending
 from app.quant.observability import log_job
 from app.quant.pool import Instrument
 from app.quant.requests import parameters_for
@@ -196,6 +197,11 @@ class QuantWorker:
                 lease.check()
                 try:
                     quality, result, rows, followup = self._perform(job)
+                except NightlyDataPending as pending:
+                    self.store.defer_nightly_data(job, pending.retry_at, pending.state)
+                    LOGGER.info("量化关键资料延迟复查 jobId=%s phase=%s retryAt=%s",
+                                job["job_id"], pending.stage, pending.retry_at.isoformat())
+                    return "DATA_RETRY_QUEUED"
                 except Exception as exc:
                     if isinstance(exc, LeaseLostError) or _collection_retry_reason(exc):
                         raise
