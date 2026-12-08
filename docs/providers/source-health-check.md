@@ -115,7 +115,7 @@ HTTP 连接上限5秒、读取默认15秒，由 `SOURCE_TIMEOUT_SECONDS` 控制�
 ## 四任务执行控制与及时发布（AUTO）
 
 - 一个服务父进程、个股/ETF/市场行情/资金四条固定自动循环，各有独立执行器和取消状态；个股最多三只、指数/行业/概念最多三项在途，各自完成即发布。完整市场优先提交资金及三项行情共四个候选，各自独立执行器并按完成顺序发布；资金只取`stock_fund_flow_individual(symbol="即时")`，ETF一次新浪全表。各任务启动间隔≥120秒；跨任务并行，慢资金完成回收后按当前窗口接续，不阻塞行情、不重叠、不补历史点。普通模块失败只降级自身；Redis控制失败或源进程异常退出停止调用。
-- 固定入口`stock:source-control:v1:entry:{monitor,etf,quotes,funds}`，日历为`:entry:calendar`，交易所字典为`:entry:reference`。CLI、默认/auto内部API和默认Provider均受控，源执行器沿业务入口取锁，不按函数硬编码到quotes。股票资料与报价共用monitor及原采样锁；ETF资料/字典/资产配置共用etf；同步完整market原子取得两个，否则立即locked/409且不留半把锁。令牌TTL30秒，每10秒续租；旧令牌不能删除新持有者。GET/SSE不取采集入口。
+- 固定入口`stock:source-control:v1:entry:{monitor,etf,quotes,funds}`，日历为`:entry:calendar`，交易所字典及其四个源请求共用`:entry:market-reference`，量化参考采集使用`:entry:reference`。CLI、默认/auto内部API和默认Provider均受控，源执行器沿业务入口取锁，不按函数硬编码到quotes。股票资料与报价共用monitor及原采样锁；ETF资料/字典/资产配置共用etf；同步完整market原子取得两个，否则立即locked/409且不留半把锁。令牌TTL30秒，每10秒续租；旧令牌不能删除新持有者。GET/SSE不取采集入口。
 - 全局`slot:global:{0..5}`最多6，THS/XQ组`slot:{ths|xq}:{0..2}`最多3，SINA/交易所组`slot:{sina|sse|szse|bse}:{0,1}`最多2，XQ含蛋卷。源进程回收后按令牌释放；子进程仅请求源/控制键，并转records释放DataFrame；服务父进程不导入AKShare/pandas。Session.send补丁仅在spawn源进程；会话/分页/重定向仍按原HTTP间隔、域名、源超时及冷却规则，仅固定即时资金两页滑动窗口与两条通道各自独占持久Session，其他分页串行；失败不交付部分汇总。
 - 日历由独立calendar入口启动补建/月度循环维护。**资金只读当年合法、覆盖该日的缓存**；缺失/覆盖不足为UNKNOWN，只降级资金模块、不发日历HTTP、不跨占quotes入口、不消费日历AUTO_RETRY_KEY。缓存已覆盖但月刷新到期时，资金仍按有效日期判断，由日历/月度入口刷新。工作日不等同交易日，UNKNOWN/休市不请求业务源。
 - 每个行情模块只发布自身patch，不初始化或降级资金；资金只发布marketFundFlow，不修改指数/行业/概念。WATCH读取最新快照，再MULTI/EXEC合并本次模块；最多3次冲突重试（首次＋3次，共4次），每次重读base/version。冲突耗尽明确失败，保留其他已发布数据；模块各自时间保持真实，快照generatedAt不倒退。版本/市场通知同事务，连续previousSnapshotId链支持原REST全量＋SSE增量/缺口重同步。

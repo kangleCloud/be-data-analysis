@@ -296,6 +296,50 @@ class MySQLStore:
                 ORDER BY r.row_index LIMIT %s OFFSET %s""", (*args, size, (page - 1) * size))
             return {"list": [self._named_body(row) for row in cursor.fetchall()], "total": total}
 
+    def overnight_archives(self, owner: str, start: str, end: str, visible: datetime) -> list[dict]:
+        """列出申请人可见、已完成且包含短期模式的研究批次时点。"""
+        earliest = datetime.fromisoformat(start).replace(tzinfo=SHANGHAI)
+        with self.cursor(stage="read_overnight_archives") as cursor:
+            cursor.execute("""SELECT job_id AS jobId, finished_time,
+                result->>'$.asOf' AS signalDate, result->>'$.signalAt' AS signalAt,
+                result->>'$.strategyCounts.short.eligibleCount' AS candidateCount,
+                JSON_EXTRACT(result,'$.universeRevisionId') AS universe_id,
+                JSON_EXTRACT(result,'$.reasons') AS reasons, result->>'$.dataVersion' AS dataVersion
+                FROM quant_analysis_job
+                WHERE owner_id IN (%s,'SYSTEM') AND kind='RESEARCH' AND status='SUCCEEDED'
+                  AND quality IN ('AVAILABLE','LIMITED') AND create_time BETWEEN %s AND %s
+                  AND finished_time<=%s AND result->>'$.asOf' BETWEEN %s AND %s
+                  AND COALESCE(parameters->>'$.strategy','short')='short'
+                  AND COALESCE(result->>'$.assetType',parameters->>'$.assetType','STOCK')='STOCK'
+                  AND COALESCE(result->>'$.group',parameters->>'$.group','MAIN')='MAIN'""",
+                (owner, utc(earliest), utc(visible), utc(visible), start, end))
+            records = []
+            for row in cursor.fetchall():
+                records.append({"jobId": row["jobId"], "signalDate": row["signalDate"], "signalAt": row["signalAt"],
+                                "finishedAt": local_iso(row["finished_time"]), "dataVersion": row["dataVersion"],
+                                "candidateCount": json.loads(row["candidateCount"] or "null"),
+                                "universeRevisionId": json.loads(row["universe_id"] or "null"),
+                                "reasons": json.loads(row["reasons"] or "[]")})
+            return records
+
+    def overnight_candidates(self, owner: str, job_id: str) -> list[dict]:
+        """用候选策略索引翻页，保留该批次全部真实入选的短期候选。"""
+        candidates = []
+        after = 0
+        with self.cursor(stage="read_overnight_candidates") as cursor:
+            while True:
+                cursor.execute("""SELECT r.row_index,r.body,r.security_name
+                    FROM quant_analysis_row AS r JOIN quant_analysis_job AS j ON j.job_id=r.job_id
+                    WHERE r.job_id=%s AND j.owner_id IN (%s,'SYSTEM') AND j.kind='RESEARCH'
+                    AND j.status='SUCCEEDED' AND r.section='candidates' AND r.strategy_key='short'
+                    AND r.row_index>=%s AND r.body->'$.eligible'=CAST('true' AS JSON)
+                    ORDER BY r.row_index LIMIT %s""", (job_id, owner, after, WRITE_ROWS))
+                page = cursor.fetchall()
+                candidates.extend({**self._named_body(row), "sourceRowIndex": row["row_index"]} for row in page)
+                if len(page) < WRITE_ROWS:
+                    return candidates
+                after = page[-1]["row_index"] + 1
+
     @staticmethod
     def _named_body(row: dict) -> dict:
         body = json.loads(row["body"])
@@ -739,6 +783,31 @@ class MySQLStore:
             row = cursor.fetchone()
             return row["retry_count"], row["retry_not_before"]
 
+    def nightly_retry_state(self, job_id: str) -> dict:
+        """读取关键资料的内部断点，不混入标的采集明细。"""
+        with self.cursor(stage="read_nightly_retry") as cursor:
+            cursor.execute("""SELECT body FROM quant_analysis_row
+                WHERE job_id=%s AND section='nightly_retry' AND row_index=0""", (job_id,))
+            row = cursor.fetchone()
+            return json.loads(row["body"]) if row is not None else {}
+
+    def defer_nightly_data(self, job: dict, retry_at: datetime, state: dict) -> None:
+        """原子保存数据复查断点并交还任务，保留基础设施重试计数。"""
+        with self.cursor(stage="defer_nightly_data") as cursor:
+            self._lock_owner(cursor, job)
+            body = canonical(state)
+            cursor.execute("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
+                VALUES (%s,'nightly_retry',0,%s) ON DUPLICATE KEY UPDATE body=%s""",
+                (job["job_id"], body, body))
+            self._check_collection_owner(cursor, job)
+            changed = cursor.execute("""UPDATE quant_analysis_job
+                SET status='QUEUED',worker_token=NULL,lease_until=NULL,retry_not_before=%s,
+                    error=NULL,update_time=UTC_TIMESTAMP(6)
+                WHERE job_id=%s AND worker_token=%s AND status='RUNNING' AND lease_until>UTC_TIMESTAMP(6)""",
+                (utc(retry_at), job["job_id"], job["worker_token"]))
+            if changed != 1:
+                raise LeaseLostError("量化采集任务租约已失效")
+
     def relinquish(self, job: dict) -> None:
         """有效领取者可将低优先级任务立即交回队列。"""
         with self.cursor(stage="relinquish") as cursor:
@@ -791,7 +860,8 @@ class MySQLStore:
         def write(cursor):
             if archive is not None:
                 archive(cursor)
-            cursor.execute("DELETE FROM quant_analysis_row WHERE job_id=%s AND section='progress'", (job["job_id"],))
+            cursor.execute("""DELETE FROM quant_analysis_row WHERE job_id=%s
+                AND section IN ('progress','nightly_retry')""", (job["job_id"],))
             named = [(section, index, row) for section in NAMED_SECTIONS
                      for index, row in enumerate(rows.get(section, ())) if row.get("symbol")]
             names = self._finish_security_names(cursor, job, result or {}, named) if named else {}
@@ -903,6 +973,7 @@ class MySQLStore:
                         stock_days: tuple[dict[str, StockDay], dict[str, StockDay], list[str]] | None = None,
                         stock_unverified: set[str] | None = None,
                         source_phase: str | None = None,
+                        benchmark_retry: dict | None = None,
                         ) -> tuple[list[int], dict]:
         """单只标的的日线、复权、状态与断点在同一事务写入，减少夜间数据库往返。"""
         def write(cursor):
@@ -930,6 +1001,8 @@ class MySQLStore:
                 checkpoint = {"coverage": result, "refs": revision_ids}
                 if source_phase == "sina" and stock_days is not None and result.get("missingDates"):
                     checkpoint.update(pendingTencent=result["missingDates"], baseStatus=base_status, baseReason=base_reason)
+                if benchmark_retry is not None:
+                    checkpoint["benchmarkRetry"] = benchmark_retry
                 body = canonical(checkpoint)
                 cursor.execute("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
                     VALUES (%s,'progress',%s,%s) ON DUPLICATE KEY UPDATE body=%s""",
@@ -1198,12 +1271,14 @@ class MySQLStore:
         return {row["symbol"]: self._revision(row) for row in cursor.fetchall()}
 
     def factor_series_batch(self, kind: str, symbols: list[str], start: str, end: str,
-                            visible: datetime, *, status_history: bool = False) -> dict[tuple[str, str], list[Revision]]:
+                            visible: datetime, *, status_history: bool = False,
+                            actions: bool = False) -> dict[tuple[str, str], list[Revision]]:
         """一次读取分片内同一可见时点的日线、证券状态及复权锚点。"""
         if not symbols:
             return {}
         cutoff = utc(visible)
         indexed = {}
+        series = "'DAILY','STATUS','QFQ','ACTIONS'" if actions else "'DAILY','STATUS','QFQ'"
         with self.cursor(stage="read_factors") as cursor:
             for batch in batched(dict.fromkeys(symbols), READ_SYMBOLS):
                 anchors = self._prior_revisions(cursor, "QFQ", kind, batch, start, cutoff)
@@ -1215,7 +1290,7 @@ class MySQLStore:
                               ORDER BY available_time DESC,id DESC) AS version_rank
                             FROM quant_data_revision
                             WHERE asset_type=%s AND symbol IN ({slots}) AND available_time<=%s
-                              AND series IN ('DAILY','STATUS','QFQ') AND trade_date BETWEEN %s AND %s
+                              AND series IN ({series}) AND trade_date BETWEEN %s AND %s
                               AND (series<>'STATUS' OR trade_date>=%s)
                         ) AS ranked JOIN quant_data_revision AS item ON item.id=ranked.id
                         JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash

@@ -14,9 +14,11 @@ from app.calendar.service import CalendarService
 from app.quant.history import SHANGHAI
 from app.quant.insights import DeepSeekInsights, InsightError, prepare_insight
 from app.quant.lease import CollectionLease, is_market_collection, mysql_connection_failure
+from app.quant.nightly_retry import NightlyDataPending
 from app.quant.observability import log_job
+from app.quant.overnight import simulate_overnight
 from app.quant.pool import Instrument
-from app.quant.requests import parameters_for
+from app.quant.requests import OVERNIGHT_DAILY, parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
 from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
 from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, quant_job_id, source_attempt_check
@@ -196,6 +198,11 @@ class QuantWorker:
                 lease.check()
                 try:
                     quality, result, rows, followup = self._perform(job)
+                except NightlyDataPending as pending:
+                    self.store.defer_nightly_data(job, pending.retry_at, pending.state)
+                    LOGGER.info("量化关键资料延迟复查 jobId=%s phase=%s retryAt=%s",
+                                job["job_id"], pending.stage, pending.retry_at.isoformat())
+                    return "DATA_RETRY_QUEUED"
                 except Exception as exc:
                     if isinstance(exc, LeaseLostError) or _collection_retry_reason(exc):
                         raise
@@ -285,9 +292,12 @@ class QuantWorker:
                    if key not in ("universeRevisionId", "queuedHistory", "signalAt", "recomputedAfterBackfill")}
         frozen = {"parameters": visible, "startedAt": started.isoformat()}
         if job["kind"] == "BACKTEST":
-            universe, revision = self.research.resolve_backtest(job["owner_id"], parameters, started)
-            frozen["instruments"] = [asdict(item) for item in universe]
-            frozen["universeRevisionId"] = revision
+            if parameters.get("mode") == OVERNIGHT_DAILY:
+                frozen["ownerId"] = job["owner_id"]
+            else:
+                universe, revision = self.research.resolve_backtest(job["owner_id"], parameters, started)
+                frozen["instruments"] = [asdict(item) for item in universe]
+                frozen["universeRevisionId"] = revision
         else:
             frozen["coverageVersion"] = COVERAGE_VERSION
             frozen["universeRevisionId"] = self.research.resolve_research(parameters, started)
@@ -303,6 +313,8 @@ class QuantWorker:
     def _compute(engine, kind, frozen):
         parameters = frozen["parameters"]
         requested = datetime.fromisoformat(frozen["startedAt"])
+        if kind == "BACKTEST" and parameters.get("mode") == OVERNIGHT_DAILY:
+            return simulate_overnight(engine.store, frozen["ownerId"], parameters, requested)
         revision = frozen["universeRevisionId"]
         if kind == "BACKTEST":
             universe = tuple(Instrument(**item) for item in frozen["instruments"])

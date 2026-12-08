@@ -87,8 +87,9 @@ class ExchangeStockProvider:
                 frame = method(**parameters)
             else:
                 host = {"sse": "query.sse.com.cn", "szse": "www.szse.cn", "bse": "www.bse.cn"}[group]
+                # 四个交易所请求复用字典批次的入口租约，避免与量化参考任务争用入口。
                 frame = self.executor.call(SourceCall(function, group, parameters, 60, (host,),
-                                                       entry_lane="reference", mode=self.mode))
+                                                       mode=self.mode))
         except Exception as exc:
             log_dictionary_failure(LOGGER, exc, phase="source", combination=combination,
                                    group=group, function=function, elapsed=time.monotonic()-started)

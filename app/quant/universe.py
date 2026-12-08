@@ -8,8 +8,9 @@ from typing import Any, Callable
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.lease import LeaseLostError
+from app.quant.nightly_retry import EmptyReferenceData, FAILURE_MESSAGES, can_retry, issue_ready, source_issue
 from app.quant.pool import Instrument
-from app.runtime.source_execution import SourceBusyError, SourceControlError
+from app.runtime.source_execution import SourceBusyError, SourceControlError, quant_job_id
 
 LOGGER = logging.getLogger(__name__)
 STOCK_GROUP = "MAIN"
@@ -106,8 +107,10 @@ def _text(value: Any) -> str:
 
 
 def _listing_rows(rows: list, market: str) -> dict[str, tuple[str, str]]:
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("交易所上市清单为空")
+    if not isinstance(rows, list):
+        raise ValueError("交易所上市清单格式无效")
+    if not rows:
+        raise EmptyReferenceData("交易所上市清单为空")
     code_field, name_field, date_field = (("证券代码", "证券简称", "上市日期") if market == "SH"
                                          else ("A股代码", "A股简称", "A股上市日期"))
     result = {}
@@ -120,7 +123,7 @@ def _listing_rows(rows: list, market: str) -> dict[str, tuple[str, str]]:
             raise ValueError("交易所上市清单含重复代码")
         result[symbol] = (_text(row[name_field]), _field_date(row[date_field]))
     if not result:
-        raise ValueError("交易所主板上市清单为空")
+        raise EmptyReferenceData("交易所主板上市清单为空")
     return result
 
 
@@ -240,31 +243,91 @@ class DailyUniverse:
 
     def discover(self, asset_type: str, trade_date: str, group: str | None = None) -> UniverseSnapshot:
         """仅采集当前上海交易日收盘后观察到的资格证据。"""
+        evidence = {}
+        self.collect_reference(asset_type, trade_date, group, evidence)
+        now = self.clock().astimezone(SHANGHAI)
+        if trade_date != now.date().isoformat():
+            raise ValueError("证券池采集跨日，当前证据不可用于研究日")
+        return self.reference_snapshot(trade_date, evidence)
+
+    def collect_reference(self, asset_type: str, trade_date: str, group: str | None, evidence: dict) -> bool:
+        """复用已验证的交易所资料，只对未通过的来源发起调用。"""
         now = self.clock().astimezone(SHANGHAI)
         if date_text(trade_date) != now.date().isoformat() or now.time() <= time(15):
             raise ValueError("自动证券状态仅支持当日收盘之后")
         if asset_type != "STOCK" or group not in {None, STOCK_GROUP}:
             raise ValueError("自动证券池仅支持沪深主板股票")
 
+        attempted = False
+        for market in MARKETS:
+            def capture(kind: str, action: Callable[[], Any]) -> None:
+                nonlocal attempted
+                key = f"{market}:{kind}"
+                entry = evidence.get(key)
+                current = self.clock().astimezone(SHANGHAI)
+                if current.date().isoformat() != trade_date:
+                    return
+                if entry is not None and (
+                    "value" in entry or not can_retry(entry["issue"]) or not issue_ready(entry["issue"], current)
+                ):
+                    return
+                attempted = True
+                try:
+                    value = action()
+                except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+                    observed = self.clock().astimezone(SHANGHAI)
+                    issue = source_issue(exc, observed)
+                    if observed.date().isoformat() == trade_date:
+                        evidence[key] = {"observedAt": observed.isoformat(), "issue": issue}
+                    LOGGER.warning("量化参考资料不可用 jobId=%s date=%s source=%s category=%s type=%s",
+                                   quant_job_id.get(), trade_date, key, issue["code"], type(exc).__name__)
+                else:
+                    observed = self.clock().astimezone(SHANGHAI)
+                    if observed.date().isoformat() == trade_date:
+                        evidence[key] = {"observedAt": observed.isoformat(), "value": value}
+
+            capture("listings", lambda: _listing_rows(self.provider.listings(market), market))
+            if "value" not in evidence.get(f"{market}:listings", {}):
+                continue
+            capture("risk", lambda: [sorted(codes) for codes in _risk_codes(self.provider.risk(market, trade_date), market)])
+            capture("halts", lambda: self._market_halts(market, trade_date))
+        return attempted
+
+    def _market_halts(self, market: str, trade_date: str) -> dict | list:
+        rows = self.provider.halts(market, trade_date)
+        if market == "SH":
+            return _sse_suspended(rows, trade_date)
+        if not isinstance(rows, list) or not all(isinstance(title, str) for title in rows):
+            raise ValueError("深交所停复牌公告格式无效")
+        return rows
+
+    def reference_snapshot(self, trade_date: str, evidence: dict, *, describe_failures: bool = False) -> UniverseSnapshot:
+        """将已保留的同日资料合并为最终证券池。"""
         instruments, statuses, reasons, issues, sources, pending = [], {}, {}, [], set(), set()
         listing_dates, risks, security_names = {}, {}, {}
         for market, label in MARKETS.items():
-            listing = self._fetch(lambda: _listing_rows(self.provider.listings(market), market),
-                                  f"{label}主板上市清单待核验", issues)
+            def reference(kind: str, message: str) -> Any:
+                entry = evidence.get(f"{market}:{kind}", {})
+                if "value" in entry:
+                    return entry["value"]
+                issue = entry.get("issue")
+                if describe_failures and issue:
+                    message += f"（{FAILURE_MESSAGES[issue['code']]}）"
+                issues.append(message)
+                return None
+
+            listing = reference("listings", f"{label}主板上市清单待核验")
             if listing is None:
                 continue
             sources.add(f"{market}:listings")
-            risk = self._fetch(lambda: _risk_codes(self.provider.risk(market, trade_date), market),
-                               f"{label}风险警示或退市整理资料待核验", issues)
+            risk = reference("risk", f"{label}风险警示或退市整理资料待核验")
             if risk is not None:
+                risk = tuple(set(codes) for codes in risk)
                 sources.add(f"{market}:risk")
-            halts = self._fetch(lambda: self.provider.halts(market, trade_date),
-                                f"{label}停复牌资料待核验", issues)
+            halts = reference("halts", f"{label}停复牌资料待核验")
             if market == "SH":
                 # 停复牌资料缺失时 halted 保持 None，不能当作「未停牌」放行。
-                halted = None if halts is None else self._fetch(
-                    lambda: _sse_suspended(halts, trade_date),
-                    f"{label}停复牌记录字段待核验", issues)
+                halted = halts
                 if halted is not None:
                     sources.add(f"{market}:halts")
             else:
@@ -325,9 +388,8 @@ class DailyUniverse:
         if instruments:
             instruments.append(Instrument("INDEX", STOCK_BENCHMARK))
             security_names["INDEX", STOCK_BENCHMARK] = "沪深300"
-        observed_at = self.clock().astimezone(SHANGHAI)
-        if observed_at.date() != now.date():
-            raise ValueError("证券池采集跨日，当前证据不可用于研究日")
+        observed_at = max((datetime.fromisoformat(entry["observedAt"]) for entry in evidence.values()
+                           if "value" in entry), default=self.clock().astimezone(SHANGHAI))
         return UniverseSnapshot(trade_date, tuple(instruments), statuses, reasons,
                                 frozenset(pending), tuple(sorted(sources)), observed_at, tuple(issues),
                                 listing_dates, risks, security_names)
