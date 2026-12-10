@@ -61,6 +61,27 @@ def _quant_source(name: str, use: str, function: str, method: str, parameters: d
 _QUANT_DAILY = {"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
                 "path": "/realstock/company/{symbol}/hisdata_klc2/klc_kl.js"}
 _QUANT_EXTRA = (
+    *(
+        {"id": f"quant-{method}-sw", "uses": ["隔夜候选板块联动与尾盘确认"],
+         "function": function, "provider": f"app.providers.akshare_quant.AkShareQuantProvider.{method}",
+         "parameters": parameters,
+         "endpoints": [{"method": "GET", "scheme": "https", "domain": "www.swsresearch.com",
+                        "path": path}],
+         "authorization": PUBLIC_AUTH,
+         "frequency": ["仅随系统研究盘后按需读取，复用共享执行配额及申万实际 HTTP 限频"],
+         "timeout": {"functionBudgetSeconds": "SOURCE_TIMEOUT_SECONDS + 17"},
+         "availability": ["同日、同指数、字段完整且可核验"],
+         "semantics": [semantics], "entrypoints": ["/internal/quant/v2/jobs"]}
+        for method, function, path, parameters, semantics in (
+            ("industry_daily", "index_analysis_daily_sw", "/institute-sw/api/index_analysis/index_analysis_report/",
+             {"symbol": "一级行业", "start_date": "{YYYYMMDD}", "end_date": "{YYYYMMDD}"},
+             "指定日期的指数收盘，按与原研究相同的交易端点计算行业超额"),
+            ("industry_members", "index_component_sw", "/institute-sw/api/index_publish/details/component_stocks/",
+             {"symbol": "{申万一级行业指数代码}"}, "当前成分只在研究日当日采集并按真实观察时间冻结"),
+            ("industry_minute", "index_min_sw", "/institute-sw/api/index_publish/details/timelines/",
+             {"symbol": "{申万一级行业指数代码}"}, "验证入围行业当日尾盘相对 14:30 是否走弱"),
+        )
+    ),
     {"id": "quant-fundamentals-ths", "uses": ["盘后候选基本面展示"],
      "function": "stock_financial_key_indicator_ths",
      "provider": "app.providers.akshare_fundamentals.AkShareFundamentalProvider.financials",

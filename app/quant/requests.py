@@ -10,9 +10,9 @@ from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.store import three_year_boundary
 from app.quant.strategy import STRATEGY_CODES as STRATEGIES, ResearchStrategy
 
-KINDS = ("COLLECT", "RESEARCH", "BACKTEST", "AI_ANALYSIS")
+KINDS = ("COLLECT", "RESEARCH", "TAIL_RESEARCH", "BACKTEST", "AI_ANALYSIS")
 STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")
-SECTIONS = ("coverage", "candidates", "factors", "orders", "trades", "equity", "marketData", "evidence")
+SECTIONS = ("coverage", "candidates", "factors", "orders", "trades", "equity", "marketData", "evidence", "comparison")
 PHASES = ("sampleIn", "validation", "sampleOut")
 COSTS = ("buyCommission", "sellCommission", "sellTax", "slippage", "minCommission")
 OVERNIGHT_DAILY = "overnightDaily"
@@ -100,7 +100,9 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
     now = now or datetime.now(SHANGHAI)
     if kind not in KINDS or not isinstance(parameters, dict):
         raise ValueError("量化任务类型或参数无效")
-    if kind in ("RESEARCH", "BACKTEST") and "replayJobId" in parameters:
+    if kind == "TAIL_RESEARCH" and "replayJobId" not in parameters:
+        raise ValueError("隔夜联合研究随系统短期研究发布，手动申请仅支持归档重放")
+    if kind in ("RESEARCH", "BACKTEST", "TAIL_RESEARCH") and "replayJobId" in parameters:
         if set(parameters) != {"replayJobId"}:
             raise ValueError("重放申请不能同时提供新的量化参数")
         return {"replayJobId": uuid_text(parameters["replayJobId"])}

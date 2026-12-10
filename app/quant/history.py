@@ -122,6 +122,9 @@ def normalize_stock_days(records: list, start: str, end: str, source: str,
                 item = {**row, "amount": _optional_stock_amount(row.get("amount")),
                         "turnover": _optional_stock_amount(row.get("turnover"))}
             body = {"time": stamp, **_bar(item, has_amount=True, has_turnover=source == SINA_SOURCE)}
+            shares = _optional_stock_amount(item.get("outstanding_share")) if source == SINA_SOURCE else None
+            if shares:
+                body["outstandingShare"] = shares
             if body["volume"] > 0 and body["amount"] == 0:
                 body["amount"] = None
             result[stamp] = StockDay(body, source, function, seen)
@@ -223,7 +226,8 @@ def normalize_minute_window(records: Any) -> dict[str, list[dict]]:
         same_day = days.setdefault(stamp.date().isoformat(), {})
         if time_key in same_day:
             raise ValueError("分钟行情时间重复")
-        same_day[time_key] = {"time": time_key, **_bar(row, has_amount=False)}
+        same_day[time_key] = {"time": time_key,
+                              **_bar({**row, "amount": _optional_stock_amount(row.get("amount"))}, has_amount=True)}
     return {day: [bars[key] for key in sorted(bars)] for day, bars in sorted(days.items())}
 
 

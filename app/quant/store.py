@@ -41,7 +41,8 @@ WriteResult = TypeVar("WriteResult")
 JOB_FIELDS = ("jobId", "requestId", "kind", "status", "quality", "createdAt", "updatedAt", "result", "error", "researchDate")
 JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality,
                   create_time AS createdAt, update_time AS updatedAt, result, error,
-                  CASE WHEN kind='RESEARCH' THEN JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.asOf')) END AS researchDate"""
+                  CASE WHEN kind IN ('RESEARCH','TAIL_RESEARCH')
+                       THEN JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.asOf')) END AS researchDate"""
 FUNDAMENTAL_JOB = "(kind='COLLECT' AND (parameters->>'$.dataType' <=> 'FUNDAMENTALS'))"
 MARKET_COLLECTION = "(kind='COLLECT' AND COALESCE(parameters->>'$.dataType','') IN ('DAILY','MINUTE','TRADES'))"
 EXPIRED_RETRY_DELAY = "CASE retry_count " + " ".join(
@@ -217,8 +218,12 @@ class MySQLStore:
         result["createdAt"] = local_iso(result["createdAt"])
         result["updatedAt"] = local_iso(result["updatedAt"])
         result["result"] = json.loads(result["result"]) if result["result"] is not None else None
-        if result["kind"] == "RESEARCH" and result["researchDate"] is None and result["result"] is not None:
+        if result["kind"] in ("RESEARCH", "TAIL_RESEARCH") and result["researchDate"] is None and result["result"] is not None:
             result["researchDate"] = result["result"].get("asOf")
+        if result["kind"] == "TAIL_RESEARCH" and result["status"] == "SUCCEEDED" and result["result"] is not None:
+            # 更新时点与成功状态在同一条数据库语句提交，重放继承原批次的公开时点。
+            if not result["result"].get("replayedFromJobId"):
+                result["result"]["signalAt"] = result["updatedAt"]
         return result
 
     def submit(self, owner: str, request_id: str, kind: str, parameters: dict) -> dict:
@@ -246,13 +251,17 @@ class MySQLStore:
                 WHERE job_id=%s AND owner_id IN (%s,'SYSTEM')""", (job_id, owner))
             return self._job(cursor.fetchone())
 
-    def list(self, owner: str, page: int, size: int, kind: str | None, status: str | None) -> dict:
+    def list(self, owner: str, page: int, size: int, kind: str | None, status: str | None,
+             source_job_id: str | None = None) -> dict:
         """按权限范围及筛选项分页读取任务。"""
         where = "owner_id IN (%s,'SYSTEM')"
         args = [owner]
         if kind is not None:
             where += " AND kind=%s"
             args.append(kind)
+        if source_job_id is not None:
+            where += " AND parameters->>'$.sourceJobId'=%s"
+            args.append(source_job_id)
         if status in FUNDAMENTAL_JOB_STATUS:
             where += " AND status IN (%s,%s)"
             args.extend((status, FUNDAMENTAL_JOB_STATUS[status]))
@@ -1375,7 +1384,23 @@ class MySQLStore:
             raise ValueError("原始输入已到期，无法按原版本重放")
         return pinned
 
-    def _load_pinned(self, cursor: Any, revision_ids: list[int]) -> tuple[PinnedSeries, set[int]]:
+    def tail_base_series(self, revision_ids: list[int], day: str) -> PinnedSeries:
+        """只展开父研究中用于联合选股的近期量价、状态和日历证据。"""
+        # 先从固定证据取得交易日，再精确限制个股与基准的观察窗口。
+        with self.cursor(stage="read_tail_inputs") as cursor:
+            calendar, _ = self._load_pinned(cursor, revision_ids,
+                "AND (item.series IN ('CALENDAR','UNIVERSE') OR (item.series='DAILY' AND item.asset_type='INDEX'))")
+            dates = sorted({row.trade_date for row in calendar.indexed.get(("CALENDAR", "MARKET", ""), ())
+                            if row.trade_date <= day})
+            first = dates[max(0, len(dates) - 6)] if dates else day
+            stocks, _ = self._load_pinned(cursor, revision_ids, """AND item.asset_type='STOCK'
+                AND ((item.series='DAILY' AND item.trade_date BETWEEN %s AND %s)
+                     OR (item.series='STATUS' AND item.trade_date=%s)
+                     OR (item.series='QFQ' AND item.trade_date<=%s))""", (first, day, day, day))
+        return PinnedSeries({**calendar.indexed, **stocks.indexed})
+
+    def _load_pinned(self, cursor: Any, revision_ids: list[int], predicate: str = "",
+                     parameters: tuple = ()) -> tuple[PinnedSeries, set[int]]:
         indexed = {}
         found = set()
         for offset in range(0, len(revision_ids), 500):
@@ -1383,7 +1408,7 @@ class MySQLStore:
             placeholders = ",".join(["%s"] * len(values))
             cursor.execute(f"""SELECT item.*,payload.body FROM quant_data_revision item
                 JOIN quant_data_payload payload ON payload.content_hash=item.content_hash
-                WHERE item.id IN ({placeholders})""", values)
+                WHERE item.id IN ({placeholders}) {predicate}""", (*values, *parameters))
             for row in cursor.fetchall():
                 key = (row["series"], row["asset_type"], row["symbol"])
                 indexed.setdefault(key, []).append(self._revision(row))
