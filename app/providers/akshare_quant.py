@@ -16,6 +16,8 @@ QUOTE_DOMAINS = ("vip.stock.finance.sina.com.cn",)
 COOLDOWN_KEYS = ("stock:quant:v2:sina:cooldown",)
 TENCENT_DOMAIN = "proxy.finance.qq.com"
 TENCENT_FUNCTION = "tencent_quant_stock_day"
+SW_SOURCE = "akshare:sw"
+SW_DOMAIN = "www.swsresearch.com"
 
 
 def sina_symbol(asset_type: str, symbol: str) -> str:
@@ -106,6 +108,24 @@ class AkShareQuantProvider:
         return self._call("stock_zh_a_hist_min_sina",
                           {"symbol": sina_symbol(asset_type, symbol), "period": str(period), "adjust": ""},
                           ("quotes.sina.cn",))
+
+    def _industry(self, function: str, params: dict) -> tuple[str, list[dict]]:
+        frame = self.executor.call(SourceCall(function, "sw", params, self.timeout_seconds + 17,
+                                              (SW_DOMAIN,)))
+        return function, frame.to_dict("records") if hasattr(frame, "to_dict") else frame
+
+    def industry_daily(self, start: str, end: str) -> tuple[str, list[dict]]:
+        """读取指定交易日期间的申万一级行业日报。"""
+        return self._industry("index_analysis_daily_sw", {"symbol": "一级行业",
+            "start_date": start.replace("-", ""), "end_date": end.replace("-", "")})
+
+    def industry_members(self, code: str) -> tuple[str, list[dict]]:
+        """读取当期申万一级行业成分。"""
+        return self._industry("index_component_sw", {"symbol": code})
+
+    def industry_minute(self, code: str) -> tuple[str, list[dict]]:
+        """读取申万行业当日分时。"""
+        return self._industry("index_min_sw", {"symbol": code})
 
     def trades(self, asset_type: str, symbol: str, trade_date: str) -> tuple[str, Any]:
         """读取指定交易日大单成交，核对每条记录的带市场代码。"""

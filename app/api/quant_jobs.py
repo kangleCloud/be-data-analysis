@@ -18,9 +18,12 @@ from app.quant.requests import (
 )
 from app.quant.research import QuantResearch, supports_replay
 from app.quant.store import ConflictError, three_year_boundary
+from app.quant.tail_comparison import comparison_rows
+from app.quant.tail_signals import STRATEGY_VERSION
 
 LOGGER = logging.getLogger(__name__)
-DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
+DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "TAIL_RESEARCH": "candidates",
+                   "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
 
 
 def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
@@ -77,11 +80,13 @@ def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
     @router.get("", summary="查询量化任务列表", dependencies=[Depends(require_store)])
     def list_jobs(ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
                   pageSize: Annotated[int, Query(ge=1, le=100)] = 20,
-                  kind: str | None = None, status: str | None = None) -> dict:
-        owner, _ = identity(ownerId)
+                  kind: str | None = None, status: str | None = None,
+                  sourceJobId: str | None = None) -> dict:
+        owner, source_job = identity(ownerId, sourceJobId)
         if kind is not None and kind not in KINDS or status is not None and status not in STATUSES:
             raise HTTPException(422, "任务类型或状态筛选无效")
-        return db(store.list, owner, pageNum, pageSize, kind, status)
+        filters = (source_job,) if source_job is not None else ()
+        return db(store.list, owner, pageNum, pageSize, kind, status, *filters)
 
     @router.get("/backtest-options", summary="分页查询可回测证券", dependencies=[Depends(require_store)])
     def backtest_options(ownerId: str, assetType: str, group: str, startDate: str, endDate: str,
@@ -143,6 +148,11 @@ def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
             if supports_replay(result["kind"], saved):
                 boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
                 saved["replayable"] = saved["replayDataFrom"] >= boundary
+        if result.get("result") and result["kind"] == "TAIL_RESEARCH":
+            saved = result["result"]
+            boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
+            saved["replayable"] = (saved.get("strategyVersion") == STRATEGY_VERSION
+                                   and bool(saved.get("replayDataFrom") and saved["replayDataFrom"] >= boundary))
         return result
 
     @router.get("/{job_id}/fundamentals", summary="读取研究信号时点的基本面和公告", dependencies=[Depends(require_store)])
@@ -169,6 +179,12 @@ def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
         section = section or DEFAULT_SECTION[result["kind"]]
         if section not in SECTIONS:
             raise HTTPException(422, "结果分区无效")
+        if section == "comparison":
+            if result["kind"] != "TAIL_RESEARCH" or any(value is not None for value in (strategy, symbol, keyword)):
+                raise HTTPException(422, "次日对照只支持隔夜联合研究")
+            comparisons = db(comparison_rows, store, owner, result, datetime.now(SHANGHAI))
+            offset = (pageNum - 1) * pageSize
+            return {"list": comparisons[offset:offset + pageSize], "total": len(comparisons)}
         if strategy is not None and (section != "candidates" or strategy not in STRATEGIES):
             raise HTTPException(422, "策略筛选仅支持候选结果")
         if symbol is not None and (section != "factors" or not re.fullmatch(r"[0-9]{6}", symbol)):

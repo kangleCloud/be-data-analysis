@@ -21,6 +21,7 @@ from app.quant.pool import Instrument
 from app.quant.requests import OVERNIGHT_DAILY, parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
 from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
+from app.quant.tail_research import TailResearch
 from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, quant_job_id, source_attempt_check
 
 LOGGER = logging.getLogger(__name__)
@@ -263,6 +264,15 @@ class QuantWorker:
             else:
                 frozen = self._freeze_input(job)
                 quality, result, rows = self._compute(self.research, kind, frozen)
+                if kind == "RESEARCH" and job["owner_id"] == SYSTEM and quality != "UNAVAILABLE":
+                    followup = (SYSTEM, system_id("tail-research", job["job_id"]), "TAIL_RESEARCH",
+                                {"sourceJobId": job["job_id"], "asOf": result["asOf"]})
+        elif kind == "TAIL_RESEARCH":
+            replay = parameters.get("replayJobId")
+            if replay is None:
+                quality, result, rows = TailResearch(self.store, self.research.provider).run(job)
+            else:
+                quality, result, rows = self._replay_tail(job, replay)
         else:
             owner = job["owner_id"]
             source = self.store.get(owner, parameters["resultJobId"])
@@ -348,3 +358,21 @@ class QuantWorker:
         self.store.freeze_run_input(job, frozen)
         replayed["replayedFromJobId"] = old_id
         return quality, replayed, rows
+
+    def _replay_tail(self, job: dict, old_id: str) -> tuple[str, dict, dict]:
+        """用原始证据重放联合排名，保留最初发布时点供次日比较。"""
+        owner = job["owner_id"]
+        prior = self.store.get(owner, old_id)
+        if prior is None or prior["status"] != "SUCCEEDED" or prior["kind"] != "TAIL_RESEARCH":
+            raise ValueError("指定隔夜联合研究不存在或未完成")
+        frozen = self.store.run_input(owner, old_id)
+        parent = self.store.get(owner, frozen["sourceJobId"]) if frozen else None
+        if not frozen or parent is None or (parent.get("result") or {}).get("dataVersion") != frozen["sourceDataVersion"]:
+            raise ValueError("原短期研究证据不可核验")
+        short = self.store.overnight_candidates(owner, frozen["sourceJobId"])
+        quality, result, rows = TailResearch(self.store, None).compute(frozen, short)
+        if result["dataVersion"] != prior["result"]["dataVersion"]:
+            raise ValueError("归档证据无法按原数据版本重放")
+        self.store.freeze_run_input(job, frozen)
+        result.update(replayedFromJobId=old_id, signalAt=prior["result"]["signalAt"])
+        return quality, result, rows
