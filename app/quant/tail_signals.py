@@ -11,8 +11,10 @@ from app.quant.history import SINA_SOURCE
 
 LEGACY_STRATEGY_VERSION = "short-sector-tail-1"
 V2_STRATEGY_VERSION = "short-sector-tail-2"
-STRATEGY_VERSION = "short-sector-tail-3"
-SUPPORTED_STRATEGY_VERSIONS = (LEGACY_STRATEGY_VERSION, V2_STRATEGY_VERSION, STRATEGY_VERSION)
+V3_STRATEGY_VERSION = "short-sector-tail-3"
+STRATEGY_VERSION = "short-sector-tail-4"
+AGGREGATE_STRATEGY_VERSIONS = (V3_STRATEGY_VERSION, STRATEGY_VERSION)
+SUPPORTED_STRATEGY_VERSIONS = (LEGACY_STRATEGY_VERSION, V2_STRATEGY_VERSION, *AGGREGATE_STRATEGY_VERSIONS)
 BASE_FACTORS = frozenset(("amount_20d", "volatility_20d", "macd_confirmation", "kdj_confirmation",
                           "volume_confirmation", "turnover_confirmation"))
 TAIL_PRIORITY = {"BREAKOUT_PULLBACK": 0, "ABOVE_VWAP_RISE": 1, "VWAP_SUPPORT": 2}
@@ -25,6 +27,10 @@ MINUTE_ANCHOR_GAP = "个股14:30锚点缺失"
 MINUTE_CONTINUOUS_GAP = "个股14:31–14:57尾盘连续竞价分钟缺失"
 MINUTE_CLOSE_GAP = "个股15:00收盘分钟缺失"
 MINUTE_INTRADAY_GAP = "个股盘中分钟缺点待量额核验"
+MINUTE_ANCHOR_UNPROVEN = "个股14:30锚点回退未通过同周期量额或收盘价核验"
+MINUTE_ANCHOR_TOO_EARLY = "个股14:30锚点前无在允许时段内实际成交的分钟"
+MINUTE_CONTINUOUS_UNPROVEN = "个股尾盘连续竞价缺点未通过同周期量额核验"
+MINUTE_CONTINUOUS_LIMIT = "个股尾盘连续竞价缺点数量或连续长度超过策略上限"
 COUNTED_MINUTE_REASONS = {MINUTE_ANCHOR_GAP, MINUTE_CONTINUOUS_GAP, MINUTE_CLOSE_GAP, MINUTE_INTRADAY_GAP}
 # 新浪成交额按人民币元归一化，跨周期累计允许一分的舍入差。
 SINA_BUCKET_AMOUNT_PRECISION = .01
@@ -42,6 +48,50 @@ CONTINUOUS_TAIL_POINTS = _minute_points(time(14, 31), AUCTION_START)
 
 
 @dataclass(frozen=True)
+class MinutePolicy:
+    """尾盘缺点政策及其可复算的归档形式。"""
+
+    earliest_anchor: time = time(14, 25)
+    max_missing: int = 2
+    max_consecutive: int = 1
+
+    def __post_init__(self) -> None:
+        if (self.earliest_anchor.tzinfo is not None or not time(14, 25) <= self.earliest_anchor <= TAIL_START
+                or self.earliest_anchor.second or self.earliest_anchor.microsecond):
+            raise ValueError("尾盘最早锚点须为14:25至14:30的整分钟")
+        if any(not 0 <= value < len(CONTINUOUS_TAIL_POINTS) for value in (self.max_missing, self.max_consecutive)):
+            raise ValueError("尾盘缺点数量与连续长度上限须为0至26")
+
+    def frozen(self) -> dict:
+        """返回归档使用的稳定字段。"""
+        return {"earliestAnchorTime": self.earliest_anchor.strftime("%H:%M"),
+                "maxMissingContinuous": self.max_missing, "maxConsecutiveMissing": self.max_consecutive}
+
+    @classmethod
+    def restore(cls, value: dict | None = None) -> "MinutePolicy":
+        """从冻结参数还原策略。"""
+        if value is None:
+            return cls()
+        return cls(time.fromisoformat(value["earliestAnchorTime"]), value["maxMissingContinuous"],
+                   value["maxConsecutiveMissing"])
+
+    def permits(self, missing: tuple[time, ...]) -> bool:
+        """同时约束关键窗口中的缺点数量和连续长度。"""
+        if len(missing) > self.max_missing:
+            return False
+        run, previous = 0, None
+        for point in missing:
+            run = run + 1 if previous is not None and point.minute == previous.minute + 1 else 1
+            if run > self.max_consecutive:
+                return False
+            previous = point
+        return True
+
+
+DEFAULT_MINUTE_POLICY = MinutePolicy()
+
+
+@dataclass(frozen=True)
 class MinuteGaps:
     """原始一分钟线的缺失范围。"""
 
@@ -49,6 +99,7 @@ class MinuteGaps:
     continuous: bool
     close: bool
     early: tuple[time, ...]
+    continuous_points: tuple[time, ...] = ()
 
     @property
     def critical(self) -> bool:
@@ -59,9 +110,10 @@ class MinuteGaps:
 def minute_gaps(rows: list[dict]) -> MinuteGaps:
     """按实际一分钟时点区分盘中缺点和尾盘关键缺点。"""
     points = {datetime.fromisoformat(row["time"]).time() for row in rows}
-    return MinuteGaps(TAIL_START not in points, not CONTINUOUS_TAIL_POINTS.issubset(points),
-                      CLOSE_TIME not in points,
-                      tuple(sorted(point for point in REGULAR_MINUTE_POINTS - points if point < TAIL_START)))
+    missing = REGULAR_MINUTE_POINTS - points
+    continuous = tuple(sorted(CONTINUOUS_TAIL_POINTS & missing))
+    return MinuteGaps(TAIL_START not in points, bool(continuous), CLOSE_TIME not in points,
+                      tuple(sorted(point for point in missing if point < TAIL_START)), continuous)
 
 
 def _bucket_end(point: time, period: int) -> time:
@@ -85,7 +137,14 @@ def _bucket_matches(minutes: list[dict], block: dict) -> bool:
 def intraday_minute_proof(rows: list[dict], five: list[dict], fifteen: list[dict] | None = None) -> str:
     """核验盘中缺点桶量额。五分钟缺桶才用十五分钟补充。"""
     gaps = minute_gaps(rows)
-    if gaps.critical or not gaps.early or not five:
+    if gaps.critical or not gaps.early:
+        return "UNVERIFIED"
+    return _minute_bucket_proof(rows, gaps.early, five, fifteen)
+
+
+def _minute_bucket_proof(rows: list[dict], missing: tuple[time, ...], five: list[dict],
+                         fifteen: list[dict] | None, *, anchor_price: float | None = None) -> str:
+    if not five:
         return "UNVERIFIED"
     trade_day = datetime.fromisoformat(rows[0]["time"]).date()
     minutes = {}
@@ -113,11 +172,15 @@ def intraday_minute_proof(rows: list[dict], five: list[dict], fifteen: list[dict
     if not five_ends:
         return "UNVERIFIED"
     missing_buckets = set()
-    for end in sorted({_bucket_end(point, 5) for point in gaps.early}):
+    def closing_matches(end: time, bar: dict) -> bool:
+        closing = number(bar.get("close"))
+        return anchor_price is None or end != TAIL_START or closing == anchor_price
+
+    for end in sorted({_bucket_end(point, 5) for point in missing}):
         if end not in five_ends:
             missing_buckets.add(_bucket_end(end, 15))
-        elif not _bucket_matches([row for point, row in minutes.items() if _bucket_end(point, 5) == end],
-                                 five_ends[end]):
+        elif not (closing_matches(end, five_ends[end]) and _bucket_matches(
+                [row for point, row in minutes.items() if _bucket_end(point, 5) == end], five_ends[end])):
             return "UNVERIFIED"
     if not missing_buckets:
         return "RECONCILED"
@@ -127,6 +190,8 @@ def intraday_minute_proof(rows: list[dict], five: list[dict], fifteen: list[dict
     for end in missing_buckets:
         block_minutes = {point: row for point, row in minutes.items() if _bucket_end(point, 15) == end}
         if end not in fifteen_ends or not _bucket_matches(list(block_minutes.values()), fifteen_ends[end]):
+            return "UNVERIFIED"
+        if end == TAIL_START and TAIL_START not in five_ends and not closing_matches(end, fifteen_ends[end]):
             return "UNVERIFIED"
         for five_end, block in five_ends.items():
             if _bucket_end(five_end, 15) == end and not _bucket_matches(
@@ -330,29 +395,61 @@ def sector_tail_return(rows: list[dict], close: float, *, version: str = STRATEG
     return close / anchor - 1
 
 
-def _minute_evidence(rows: list[dict], daily: dict, *, version: str = STRATEGY_VERSION,
-                     supplements: dict[int, list[dict]] | None = None
-                     ) -> tuple[tuple[list[dict], list[dict], dict] | None, str | None]:
+@dataclass
+class MinuteAssessment:
+    """原始分钟核验、待补周期和单项核验结果。"""
+
+    evidence: tuple[list[dict], list[dict], dict] | None = None
+    reason: str | None = None
+    next_period: int | None = None
+    anchor_fallback_at: str | None = None
+    continuous_end_at: str | None = None
+    continuous_accepted: bool = False
+
+
+def assess_minutes(rows: list[dict], daily: dict | None, *, version: str = STRATEGY_VERSION,
+                   supplements: dict[int, list[dict]] | None = None,
+                   policy: MinutePolicy = DEFAULT_MINUTE_POLICY) -> MinuteAssessment:
+    """使用原始分钟和同证券同日聚合证据核验尾盘。"""
+    if not daily or not rows and version not in AGGREGATE_STRATEGY_VERSIONS:
+        return MinuteAssessment(reason="缺少个股分钟或日线归档")
+    rows = [dict(row) for row in rows]
     points = {datetime.fromisoformat(row["time"]).time(): row for row in rows}
     pre_points = sorted(point for point in points if OPEN_TIME <= point <= TAIL_START)
     active_points = sorted(point for point in points if TAIL_START < point <= AUCTION_START)
     pre = [points[point] for point in pre_points]
     active = [points[point] for point in active_points]
     close = points.get(CLOSE_TIME)
-    gaps = minute_gaps(rows) if version == STRATEGY_VERSION else None
-    if gaps is not None and gaps.critical:
+    gaps = minute_gaps(rows) if version in AGGREGATE_STRATEGY_VERSIONS else None
+    allows_tail_gaps = version == STRATEGY_VERSION
+    anchor = points.get(TAIL_START)
+    if allows_tail_gaps:
+        if gaps.close:
+            return MinuteAssessment(reason=MINUTE_CLOSE_GAP)
+        if len(active) + len(gaps.continuous_points) != len(CONTINUOUS_TAIL_POINTS):
+            return MinuteAssessment(reason=MINUTE_COVERAGE_GAP)
+        if not policy.permits(gaps.continuous_points):
+            return MinuteAssessment(reason=MINUTE_CONTINUOUS_LIMIT)
         if gaps.anchor:
-            return None, MINUTE_ANCHOR_GAP
-        return None, MINUTE_CONTINUOUS_GAP if gaps.continuous else MINUTE_CLOSE_GAP
-    if not pre or TAIL_START not in points or len(active) != 27 or close is None:
-        return None, MINUTE_COVERAGE_GAP
+            anchor = next((row for row in reversed(pre)
+                           if datetime.fromisoformat(row["time"]).time() >= policy.earliest_anchor and row["volume"] > 0), None)
+            if anchor is None:
+                return MinuteAssessment(reason=MINUTE_ANCHOR_TOO_EARLY)
+        if not active:
+            return MinuteAssessment(reason=MINUTE_CONTINUOUS_UNPROVEN)
+    elif gaps is not None and gaps.critical:
+        if gaps.anchor:
+            return MinuteAssessment(reason=MINUTE_ANCHOR_GAP)
+        return MinuteAssessment(reason=MINUTE_CONTINUOUS_GAP if gaps.continuous else MINUTE_CLOSE_GAP)
+    if not pre or anchor is None or close is None or (not allows_tail_gaps and len(active) != 27):
+        return MinuteAssessment(reason=MINUTE_COVERAGE_GAP)
     if abs(close["close"] - daily["close"]) > .005:
-        return None, MINUTE_PRICE_GAP
+        return MinuteAssessment(reason=MINUTE_PRICE_GAP)
     running_volume = running_amount = 0.0
     for row in [*pre, *active, close]:
         volume, amount = row["volume"], row.get("amount")
         if (volume > 0 and (amount is None or amount <= 0)) or (volume == 0 and amount not in (0, None)):
-            return None, MINUTE_AMOUNT_GAP
+            return MinuteAssessment(reason=MINUTE_AMOUNT_GAP)
         running_volume += volume
         running_amount += amount or 0
         row["vwap"] = running_amount / running_volume if running_volume else None
@@ -361,49 +458,89 @@ def _minute_evidence(rows: list[dict], daily: dict, *, version: str = STRATEGY_V
     if (abs(pre[0]["open"] - opening) > .005
             or abs(max(row["high"] for row in known) - high) > .005
             or abs(min(row["low"] for row in known) - low) > .005):
-        return None, MINUTE_PRICE_GAP
+        return MinuteAssessment(reason=MINUTE_PRICE_GAP)
     volume_gap = daily["volume"] - running_volume
     if not running_volume or volume_gap < -.5:
-        return None, MINUTE_VOLUME_GAP
+        return MinuteAssessment(reason=MINUTE_VOLUME_GAP)
     needs_reconciliation = False
     if volume_gap > .5:
         source = daily.get("dailySource")
         if version == LEGACY_STRATEGY_VERSION or source != SINA_SOURCE or daily.get("amountSource", source) != source:
-            return None, MINUTE_VOLUME_GAP
+            return MinuteAssessment(reason=MINUTE_VOLUME_GAP)
         # 日线可纳入盘后成交。分钟覆盖需完整，或在新版继续核验盘中缺点。
         observed_points = set(pre_points) | set(active_points) | {CLOSE_TIME}
-        sparse_allowed = gaps is not None and gaps.early and observed_points <= REGULAR_MINUTE_POINTS
+        sparse_allowed = gaps is not None and (gaps.early or allows_tail_gaps and (gaps.anchor or gaps.continuous))
         if observed_points != REGULAR_MINUTE_POINTS:
-            if not sparse_allowed:
-                return None, MINUTE_COVERAGE_GAP
-            needs_reconciliation = True
+            if not sparse_allowed or not observed_points <= REGULAR_MINUTE_POINTS:
+                return MinuteAssessment(reason=MINUTE_COVERAGE_GAP)
+            needs_reconciliation = bool(gaps.early)
         daily_amount = number(daily.get("amount"))
         if daily_amount is None or daily_amount <= running_amount:
-            return None, MINUTE_AMOUNT_GAP
+            return MinuteAssessment(reason=MINUTE_AMOUNT_GAP)
     if any(row["vwap"] is None for row in [*active, close]):
-        return None, MINUTE_AMOUNT_GAP
+        return MinuteAssessment(reason=MINUTE_AMOUNT_GAP)
+    assessment = MinuteAssessment()
+    supplements = supplements or {}
+    if allows_tail_gaps and (gaps.anchor or gaps.continuous):
+        _assess_tail_gaps(assessment, rows, gaps, anchor, active, supplements)
     if needs_reconciliation:
-        supplements = supplements or {}
-        if intraday_minute_proof(rows, supplements.get(5, []), supplements.get(15)) != "RECONCILED":
-            return None, MINUTE_INTRADAY_GAP
-        close["reconciledIntraday"] = True
+        result = _minute_bucket_proof(rows, gaps.early, supplements.get(5, []), supplements.get(15))
+        if result != "RECONCILED":
+            _record_proof_failure(assessment, result, MINUTE_INTRADAY_GAP, supplements)
+        else:
+            close["reconciledIntraday"] = True
+    if assessment.reason is not None:
+        return assessment
+    if allows_tail_gaps and (gaps.anchor or gaps.continuous):
+        close["anchorClose"] = anchor["close"]
+        close["verifiedTailGaps"] = True
     close["cumulativeVolume"] = running_volume
-    return (pre, active, close), None
+    assessment.evidence = (pre, active, close)
+    return assessment
+
+
+def _record_proof_failure(assessment: MinuteAssessment, result: str, reason: str, supplements: dict) -> None:
+    if assessment.reason is None:
+        assessment.reason = reason
+    if not supplements.get(5):
+        assessment.next_period = 5
+    elif result == "NEEDS_FIFTEEN" and not supplements.get(15):
+        assessment.next_period = 15
+
+
+def _assess_tail_gaps(assessment: MinuteAssessment, rows: list[dict], gaps: MinuteGaps,
+                      anchor: dict, active: list[dict], supplements: dict[int, list[dict]]) -> None:
+    five, fifteen = supplements.get(5, []), supplements.get(15)
+    if gaps.anchor:
+        anchor_time = datetime.fromisoformat(anchor["time"]).time()
+        missing = (*[point for point in gaps.early if point > anchor_time], TAIL_START)
+        result = _minute_bucket_proof(rows, missing, five, fifteen, anchor_price=anchor["close"])
+        if result == "RECONCILED":
+            assessment.anchor_fallback_at = anchor["time"]
+        else:
+            _record_proof_failure(assessment, result, MINUTE_ANCHOR_UNPROVEN, supplements)
+    if gaps.continuous:
+        result = _minute_bucket_proof(rows, gaps.continuous_points, five, fifteen)
+        if result == "RECONCILED":
+            assessment.continuous_accepted = True
+            if AUCTION_START in gaps.continuous_points:
+                assessment.continuous_end_at = active[-1]["time"]
+        else:
+            _record_proof_failure(assessment, result, MINUTE_CONTINUOUS_UNPROVEN, supplements)
 
 
 def minute_ready(rows: list[dict], daily: dict | None, *, version: str = STRATEGY_VERSION,
-                 supplements: dict[int, list[dict]] | None = None) -> bool:
+                 supplements: dict[int, list[dict]] | None = None,
+                 policy: MinutePolicy = DEFAULT_MINUTE_POLICY) -> bool:
     """只有可完成收盘对账的分钟归档可以跳过源补采。"""
-    return minute_issue(rows, daily, version=version, supplements=supplements) is None
+    return assess_minutes(rows, daily, version=version, supplements=supplements, policy=policy).evidence is not None
 
 
 def minute_issue(rows: list[dict], daily: dict | None, *, version: str = STRATEGY_VERSION,
-                 supplements: dict[int, list[dict]] | None = None) -> str | None:
+                 supplements: dict[int, list[dict]] | None = None,
+                 policy: MinutePolicy = DEFAULT_MINUTE_POLICY) -> str | None:
     """给出原始分钟证据首先未通过的校验。"""
-    if daily is None:
-        return "缺少个股分钟或日线归档"
-    _, reason = _minute_evidence([dict(row) for row in rows], daily, version=version, supplements=supplements)
-    return reason
+    return assess_minutes(rows, daily, version=version, supplements=supplements, policy=policy).reason
 
 
 def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInput) -> tuple[str | None, float | None]:
@@ -415,29 +552,40 @@ def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInpu
         low = min(row["low"] for row in [*pre, *active])
         if low < opening and close["close"] > low:
             return "FAILED_REBOUND", opening
+    anchor_close = close.get("anchorClose", pre[-1]["close"])
+    verified_gaps = close.get("verifiedTailGaps", False)
     peak_at = max(range(len(active)), key=lambda i: active[i]["high"])
-    peak = active[peak_at]["high"]
+    peak_row = active[peak_at]
+    peak = peak_row["high"]
     retreat = active[peak_at + 1:]
     if retreat:
         low = min(row["low"] for row in retreat)
         supported = all(row["low"] >= row["vwap"] for row in retreat)
+        if verified_gaps:
+            # 已核验的缺点计入时窗分母，价格与成交额只取真实分钟。
+            advancing_slots = datetime.fromisoformat(peak_row["time"]).minute - TAIL_START.minute
+            retreat_slots = len(CONTINUOUS_TAIL_POINTS) - advancing_slots
+            reduced = sum(row["volume"] for row in retreat) * advancing_slots < (
+                sum(row["volume"] for row in active[:peak_at + 1]) * retreat_slots)
+        else:
+            reduced = fmean(row["volume"] for row in retreat) < fmean(row["volume"] for row in active[:peak_at + 1])
         if (peak > max(row["high"] for row in pre) and low < peak and supported
-                and close["close"] > low and fmean(row["volume"] for row in retreat)
-                < fmean(row["volume"] for row in active[:peak_at + 1])):
+                and close["close"] > low and reduced):
             return "BREAKOUT_PULLBACK", low
-    prices = [pre[-1]["close"], *(row["close"] for row in active)]
+    prices = [anchor_close, *(row["close"] for row in active)]
     differences = [right - left for left, right in zip(prices, prices[1:])]
-    if (active[-1]["close"] > pre[-1]["close"] and close["close"] > pre[-1]["close"]
+    if (active[-1]["close"] > anchor_close and close["close"] > anchor_close
             and sum(x > 0 for x in differences) > sum(x < 0 for x in differences)
-            and sum(row["close"] > row["vwap"] for row in active) * 2 > len(active)):
+            and sum(row["close"] > row["vwap"] for row in active) * 2 > len(CONTINUOUS_TAIL_POINTS)):
         return "ABOVE_VWAP_RISE", close["vwap"]
-    if retreat and peak > pre[-1]["close"] and close["close"] < peak and close["close"] >= close["vwap"]:
+    if retreat and peak > anchor_close and close["close"] < peak and close["close"] >= close["vwap"]:
         if all(row["low"] >= row["vwap"] for row in retreat):
             return "VWAP_SUPPORT", close["vwap"]
     if len(stock.prior_ranges) == 5 and (daily["high"] - daily["low"]) / opening < median(stock.prior_ranges):
         prior_low, prior_high = min(row["low"] for row in pre), max(row["high"] for row in pre)
         recent = [row for row in pre if time(14, 3) < datetime.fromisoformat(row["time"]).time() <= TAIL_START]
-        if (len(recent) == len(active) and all(row["low"] >= prior_low and row["high"] <= prior_high for row in active)
+        if (len(recent) == len(CONTINUOUS_TAIL_POINTS)
+                and all(row["low"] >= prior_low and row["high"] <= prior_high for row in active)
                 and sum(row["volume"] for row in active) <= sum(row["volume"] for row in recent)):
             return "SIDEWAYS", None
     return None, None
@@ -445,25 +593,33 @@ def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInpu
 
 def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[str, list[dict]],
                  industry_tails: dict[str, float | None], *, version: str = STRATEGY_VERSION,
-                 supplements: dict[str, dict[int, list[dict]]] | None = None) -> list[dict]:
+                 supplements: dict[str, dict[int, list[dict]]] | None = None,
+                 policy: MinutePolicy = DEFAULT_MINUTE_POLICY) -> list[dict]:
     """使用同业尾盘和个股完整分钟证据确认形态、排名。"""
     for row in rows:
         if not row.get("sectorQualified"):
             continue
         symbol = row["symbol"]
         stock = stocks[symbol]
-        minute_rows = [dict(bar) for bar in minutes.get(symbol, ())]
+        minute_rows = minutes.get(symbol, [])
         tail = industry_tails.get(row["industryCode"])
         extra = (supplements or {}).get(symbol)
-        evidence, gap = (_minute_evidence(minute_rows, stock.daily_bar, version=version, supplements=extra)
-                         if stock.daily_bar and (minute_rows or version == STRATEGY_VERSION)
-                         else (None, "缺少个股分钟或日线归档"))
-        if version == STRATEGY_VERSION:
+        assessment = assess_minutes(minute_rows, stock.daily_bar, version=version, supplements=extra, policy=policy)
+        evidence, gap = assessment.evidence, assessment.reason
+        if version in AGGREGATE_STRATEGY_VERSIONS:
             gaps = minute_gaps(minute_rows)
             row["minuteCoverage"] = {"reconciled": bool(evidence and evidence[-1].get("reconciledIntraday")),
                                      "missingAnchor": gaps.anchor,
                                      "missingContinuous": gaps.continuous, "missingClose": gaps.close,
                                      "unverifiedIntraday": gap == MINUTE_INTRADAY_GAP}
+            if version == STRATEGY_VERSION:
+                coverage = row["minuteCoverage"]
+                coverage["continuousGapAccepted"] = assessment.continuous_accepted
+                coverage["continuousMissingTimes"] = [point.strftime("%H:%M") for point in gaps.continuous_points]
+                if assessment.anchor_fallback_at:
+                    coverage["anchorFallbackAt"] = assessment.anchor_fallback_at
+                if assessment.continuous_end_at:
+                    coverage["continuousEndAt"] = assessment.continuous_end_at
         if evidence is None:
             if version == LEGACY_STRATEGY_VERSION:
                 gap = "个股尾盘分钟、收盘对账或分时均价证据不足"
