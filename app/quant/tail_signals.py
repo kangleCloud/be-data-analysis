@@ -7,11 +7,29 @@ from datetime import datetime, time
 from math import isfinite
 from statistics import fmean, median
 
-STRATEGY_VERSION = "short-sector-tail-1"
+from app.quant.history import SINA_SOURCE
+
+LEGACY_STRATEGY_VERSION = "short-sector-tail-1"
+STRATEGY_VERSION = "short-sector-tail-2"
+SUPPORTED_STRATEGY_VERSIONS = (LEGACY_STRATEGY_VERSION, STRATEGY_VERSION)
 BASE_FACTORS = frozenset(("amount_20d", "volatility_20d", "macd_confirmation", "kdj_confirmation",
                           "volume_confirmation", "turnover_confirmation"))
 TAIL_PRIORITY = {"BREAKOUT_PULLBACK": 0, "ABOVE_VWAP_RISE": 1, "VWAP_SUPPORT": 2}
 OPEN_TIME, TAIL_START, AUCTION_START, CLOSE_TIME = time(9, 30), time(14, 30), time(14, 57), time(15)
+MINUTE_COVERAGE_GAP = "个股1分钟尾盘时间点或收盘记录不全"
+MINUTE_PRICE_GAP = "个股分钟价格与日线开高低收不一致"
+MINUTE_AMOUNT_GAP = "个股分钟成交额缺失或不一致，无法计算分时均价"
+MINUTE_VOLUME_GAP = "个股分钟累计股数与日线不一致"
+
+
+def _minute_points(start: time, end: time) -> set[time]:
+    return {time(*divmod(point, 60))
+            for point in range(start.hour * 60 + start.minute, end.hour * 60 + end.minute + 1)}
+
+
+REGULAR_MINUTE_POINTS = frozenset(
+    _minute_points(time(9, 31), time(11, 30)) | _minute_points(time(13, 1), AUCTION_START) | {CLOSE_TIME}
+)
 
 
 @dataclass(frozen=True)
@@ -190,48 +208,73 @@ def _rank_key(row: dict) -> tuple:
     return -row["score"], row["shortRank"], row["symbol"]
 
 
-def sector_tail_return(rows: list[dict], close: float) -> float | None:
-    """行业分时以 14:30 锚定，并与同日行业收盘价对齐。"""
+def sector_tail_return(rows: list[dict], close: float, *, version: str = STRATEGY_VERSION) -> float | None:
+    """用同日分时确认尾盘覆盖，以申万日报正式收盘价计算收益。"""
     points = {datetime.fromisoformat(row["time"]).time(): row["close"] for row in rows}
-    anchor = points.get(TAIL_START)
-    closing = points.get(CLOSE_TIME)
-    if anchor and closing and abs(closing - close) <= .011 and any(TAIL_START < point < CLOSE_TIME for point in points):
-        return closing / anchor - 1
-    return None
-
-
-def _minute_evidence(rows: list[dict], daily: dict) -> tuple[list[dict], list[dict], dict] | None:
-    points = {datetime.fromisoformat(row["time"]).time(): row for row in rows}
-    pre = [row for point, row in sorted(points.items()) if OPEN_TIME <= point <= TAIL_START]
-    active = [row for point, row in sorted(points.items()) if TAIL_START < point <= AUCTION_START]
-    close = points.get(CLOSE_TIME)
-    if (not pre or TAIL_START not in points or len(active) != 27 or close is None
-            or abs(close["close"] - daily["close"]) > .005):
+    anchor, closing = points.get(TAIL_START), points.get(CLOSE_TIME)
+    if not anchor:
         return None
+    if version == LEGACY_STRATEGY_VERSION:
+        if closing and abs(closing - close) <= .011 and any(TAIL_START < point < CLOSE_TIME for point in points):
+            return closing / anchor - 1
+        return None
+    # 申万分时一般结束在连续竞价末段，15:00 正式收盘由同日行业日报给出。
+    if closing is not None:
+        if abs(closing - close) > .011 or not any(TAIL_START < point < CLOSE_TIME for point in points):
+            return None
+    elif not any(AUCTION_START <= point < time(14, 58) for point in points):
+        return None
+    return close / anchor - 1
+
+
+def _minute_evidence(rows: list[dict], daily: dict, *,
+                     version: str = STRATEGY_VERSION) -> tuple[tuple[list[dict], list[dict], dict] | None, str | None]:
+    points = {datetime.fromisoformat(row["time"]).time(): row for row in rows}
+    pre_points = sorted(point for point in points if OPEN_TIME <= point <= TAIL_START)
+    active_points = sorted(point for point in points if TAIL_START < point <= AUCTION_START)
+    pre = [points[point] for point in pre_points]
+    active = [points[point] for point in active_points]
+    close = points.get(CLOSE_TIME)
+    if not pre or TAIL_START not in points or len(active) != 27 or close is None:
+        return None, MINUTE_COVERAGE_GAP
+    if abs(close["close"] - daily["close"]) > .005:
+        return None, MINUTE_PRICE_GAP
     running_volume = running_amount = 0.0
     for row in [*pre, *active, close]:
         volume, amount = row["volume"], row.get("amount")
-        if volume > 0 and (amount is None or amount <= 0):
-            return None
-        if volume == 0 and amount not in (0, None):
-            return None
+        if (volume > 0 and (amount is None or amount <= 0)) or (volume == 0 and amount not in (0, None)):
+            return None, MINUTE_AMOUNT_GAP
         running_volume += volume
         running_amount += amount or 0
         row["vwap"] = running_amount / running_volume if running_volume else None
     opening, high, low = daily["open"], daily["high"], daily["low"]
     known = [*pre, *active, close]
-    if (not running_volume or abs(running_volume - daily["volume"]) > .5
-            or abs(pre[0]["open"] - opening) > .005
+    if (abs(pre[0]["open"] - opening) > .005
             or abs(max(row["high"] for row in known) - high) > .005
-            or abs(min(row["low"] for row in known) - low) > .005
-            or any(row["vwap"] is None for row in [*active, close])):
-        return None
-    return pre, active, close
+            or abs(min(row["low"] for row in known) - low) > .005):
+        return None, MINUTE_PRICE_GAP
+    volume_gap = daily["volume"] - running_volume
+    if not running_volume or volume_gap < -.5:
+        return None, MINUTE_VOLUME_GAP
+    if volume_gap > .5:
+        source = daily.get("dailySource")
+        if version == LEGACY_STRATEGY_VERSION or source != SINA_SOURCE or daily.get("amountSource", source) != source:
+            return None, MINUTE_VOLUME_GAP
+        # 日线可纳入盘后成交。仅在常规分钟序列逐点齐全且同源日线量额更高时，按分钟覆盖范围计算均价。
+        if (set(pre_points) | set(active_points) | {CLOSE_TIME}) != REGULAR_MINUTE_POINTS:
+            return None, MINUTE_COVERAGE_GAP
+        daily_amount = number(daily.get("amount"))
+        if daily_amount is None or daily_amount <= running_amount:
+            return None, MINUTE_AMOUNT_GAP
+    if any(row["vwap"] is None for row in [*active, close]):
+        return None, MINUTE_AMOUNT_GAP
+    close["cumulativeVolume"] = running_volume
+    return (pre, active, close), None
 
 
 def minute_ready(rows: list[dict], daily: dict | None) -> bool:
     """只有可完成收盘对账的分钟归档可以跳过源补采。"""
-    return bool(daily and _minute_evidence([dict(row) for row in rows], daily))
+    return bool(daily and _minute_evidence([dict(row) for row in rows], daily)[0] is not None)
 
 
 def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInput) -> tuple[str | None, float | None]:
@@ -272,7 +315,7 @@ def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInpu
 
 
 def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[str, list[dict]],
-                 industry_tails: dict[str, float | None]) -> list[dict]:
+                 industry_tails: dict[str, float | None], *, version: str = STRATEGY_VERSION) -> list[dict]:
     """使用同业尾盘和个股完整分钟证据确认形态、排名。"""
     for row in rows:
         if not row.get("sectorQualified"):
@@ -281,12 +324,18 @@ def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[
         stock = stocks[symbol]
         minute_rows = [dict(bar) for bar in minutes.get(symbol, ())]
         tail = industry_tails.get(row["industryCode"])
-        evidence = _minute_evidence(minute_rows, stock.daily_bar) if minute_rows and stock.daily_bar else None
+        evidence, gap = (_minute_evidence(minute_rows, stock.daily_bar, version=version) if minute_rows and stock.daily_bar
+                         else (None, "缺少个股分钟或日线归档"))
         if evidence is None:
-            row.update(decision="UNVERIFIED", reason="个股尾盘分钟、收盘对账或分时均价证据不足")
+            if version == LEGACY_STRATEGY_VERSION:
+                gap = "个股尾盘分钟、收盘对账或分时均价证据不足"
+            row.update(decision="UNVERIFIED", reason=gap)
             continue
         pattern, support = _classify(*evidence, stock)
         row.update(pattern=pattern, supportPrice=support, vwap=evidence[-1]["vwap"], industryTailReturn=tail)
+        if version != LEGACY_STRATEGY_VERSION:
+            minute_volume, daily_volume = evidence[-1]["cumulativeVolume"], stock.daily_bar["volume"]
+            row.update(minuteVolume=minute_volume, dailyVolume=daily_volume, dailyVolumeGap=daily_volume - minute_volume)
         if pattern in ("BREAK_OPEN", "FAILED_REBOUND"):
             row.update(decision="EXCLUDED", reason="尾盘收于开盘价下方")
         elif tail is None:

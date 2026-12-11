@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from app.core.config import Settings
 from app.quant.fundamental_preview import FundamentalPreview, PreviewUnavailable
 from app.quant.fundamental_store import FundamentalStore
-from app.quant.history import SHANGHAI, validate_symbol
+from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.requests import (
     KINDS, PERIODS, SECTIONS, STATUSES, STRATEGIES, backtest_options_for, bounded_date,
     coverage_audit_for, owner_text, parameters_for, uuid_text,
@@ -19,7 +19,7 @@ from app.quant.requests import (
 from app.quant.research import QuantResearch, supports_replay
 from app.quant.store import ConflictError, three_year_boundary
 from app.quant.tail_comparison import comparison_rows
-from app.quant.tail_signals import STRATEGY_VERSION
+from app.quant.tail_signals import SUPPORTED_STRATEGY_VERSIONS
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "TAIL_RESEARCH": "candidates",
@@ -75,17 +75,36 @@ def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
             parameters = parameters_for(kind, body.get("parameters"))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        requested_tail = parameters.get("recomputeJobId") or parameters.get("repairJobId")
+        if kind == "TAIL_RESEARCH" and requested_tail is not None:
+            prior = db(store.get, owner, requested_tail)
+            if prior is None or prior["kind"] != "TAIL_RESEARCH" or prior["status"] != "SUCCEEDED":
+                raise HTTPException(404, "隔夜联合研究不存在或未完成")
+            original = prior.get("result") or {}
+            if not original.get("asOf") or "recomputeJobId" in parameters and not original.get("sourceJobId"):
+                raise HTTPException(409, "原短期研究编号或研究日缺失")
+            if "repairJobId" in parameters and (prior["quality"] not in ("LIMITED", "UNAVAILABLE")
+                                                or not original.get("scheduledPublishAt")):
+                raise HTTPException(409, "原定时发布批次没有待补采证据")
+            parameters["asOf"] = original["asOf"]
+            if original.get("sourceJobId"):
+                parameters["sourceJobId"] = original["sourceJobId"]
         return db(store.submit, owner, request, kind, parameters)
 
     @router.get("", summary="查询量化任务列表", dependencies=[Depends(require_store)])
     def list_jobs(ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
                   pageSize: Annotated[int, Query(ge=1, le=100)] = 20,
                   kind: str | None = None, status: str | None = None,
-                  sourceJobId: str | None = None) -> dict:
+                  sourceJobId: str | None = None, researchDate: str | None = None) -> dict:
         owner, source_job = identity(ownerId, sourceJobId)
         if kind is not None and kind not in KINDS or status is not None and status not in STATUSES:
             raise HTTPException(422, "任务类型或状态筛选无效")
-        filters = (source_job,) if source_job is not None else ()
+        if researchDate is not None:
+            try:
+                researchDate = date_text(researchDate)
+            except ValueError as exc:
+                raise HTTPException(422, "研究日须为 YYYY-MM-DD") from exc
+        filters = (source_job, researchDate) if researchDate is not None else ((source_job,) if source_job else ())
         return db(store.list, owner, pageNum, pageSize, kind, status, *filters)
 
     @router.get("/backtest-options", summary="分页查询可回测证券", dependencies=[Depends(require_store)])
@@ -151,7 +170,7 @@ def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
         if result.get("result") and result["kind"] == "TAIL_RESEARCH":
             saved = result["result"]
             boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
-            saved["replayable"] = (saved.get("strategyVersion") == STRATEGY_VERSION
+            saved["replayable"] = (saved.get("strategyVersion") in SUPPORTED_STRATEGY_VERSIONS and bool(saved.get("sourceJobId"))
                                    and bool(saved.get("replayDataFrom") and saved["replayDataFrom"] >= boundary))
         return result
 

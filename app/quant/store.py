@@ -39,12 +39,13 @@ RETENTION_ROWS = 500
 RETENTION_STAGES = ("prune_revisions", "prune_payloads", "prune_jobs")
 WriteResult = TypeVar("WriteResult")
 JOB_FIELDS = ("jobId", "requestId", "kind", "status", "quality", "createdAt", "updatedAt", "result", "error", "researchDate")
+JOB_RESEARCH_DATE = "COALESCE(parameters->>'$.asOf', result->>'$.asOf')"
 JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality,
                   create_time AS createdAt, update_time AS updatedAt, result, error,
-                  CASE WHEN kind IN ('RESEARCH','TAIL_RESEARCH')
-                       THEN JSON_UNQUOTE(JSON_EXTRACT(parameters,'$.asOf')) END AS researchDate"""
+                  CASE WHEN kind IN ('RESEARCH','TAIL_RESEARCH') THEN """ + JOB_RESEARCH_DATE + " END AS researchDate"
 FUNDAMENTAL_JOB = "(kind='COLLECT' AND (parameters->>'$.dataType' <=> 'FUNDAMENTALS'))"
 MARKET_COLLECTION = "(kind='COLLECT' AND COALESCE(parameters->>'$.dataType','') IN ('DAILY','MINUTE','TRADES'))"
+SCHEDULED_TAIL_JOB = "(kind='TAIL_RESEARCH' AND (parameters->>'$.scheduled' <=> 'true'))"
 EXPIRED_RETRY_DELAY = "CASE retry_count " + " ".join(
     f"WHEN {count} THEN {delay}" for count, delay in enumerate(RETRY_DELAYS)
 ) + " ELSE 0 END"
@@ -224,18 +225,21 @@ class MySQLStore:
             # 更新时点与成功状态在同一条数据库语句提交，重放继承原批次的公开时点。
             if not result["result"].get("replayedFromJobId"):
                 result["result"]["signalAt"] = result["updatedAt"]
+            result["result"]["repairable"] = (result["quality"] in ("LIMITED", "UNAVAILABLE")
+                                              and bool(result["result"].get("scheduledPublishAt")))
         return result
 
-    def submit(self, owner: str, request_id: str, kind: str, parameters: dict) -> dict:
+    def submit(self, owner: str, request_id: str, kind: str, parameters: dict, *, initial_result: dict | None = None) -> dict:
         """按申请人和请求 ID 幂等入队。"""
         request_hash, job_id = digest([kind, parameters]), str(uuid4())
         status = FUND_QUEUE if kind == "COLLECT" and parameters.get("dataType") == "FUNDAMENTALS" else "QUEUED"
         with self.cursor(stage="enqueue") as cursor:
             cursor.execute("""INSERT INTO quant_analysis_job
-                (job_id, owner_id, request_id, kind, status, request_hash, parameters, create_time, update_time)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                (job_id, owner_id, request_id, kind, status, request_hash, parameters, result, create_time, update_time)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
                 ON DUPLICATE KEY UPDATE job_id=job_id""",
-                (job_id, owner, request_id, kind, status, request_hash, canonical(parameters)))
+                (job_id, owner, request_id, kind, status, request_hash, canonical(parameters),
+                 canonical(initial_result) if initial_result is not None else None))
             cursor.execute(f"""SELECT {JOB_COLUMNS}, request_hash FROM quant_analysis_job
                 WHERE owner_id=%s AND request_id=%s""", (owner, request_id))
             row = cursor.fetchone()
@@ -252,7 +256,7 @@ class MySQLStore:
             return self._job(cursor.fetchone())
 
     def list(self, owner: str, page: int, size: int, kind: str | None, status: str | None,
-             source_job_id: str | None = None) -> dict:
+             source_job_id: str | None = None, research_date: str | None = None) -> dict:
         """按权限范围及筛选项分页读取任务。"""
         where = "owner_id IN (%s,'SYSTEM')"
         args = [owner]
@@ -260,8 +264,11 @@ class MySQLStore:
             where += " AND kind=%s"
             args.append(kind)
         if source_job_id is not None:
-            where += " AND parameters->>'$.sourceJobId'=%s"
-            args.append(source_job_id)
+            where += " AND (parameters->>'$.sourceJobId'=%s OR result->>'$.sourceJobId'=%s)"
+            args.extend((source_job_id, source_job_id))
+        if research_date is not None:
+            where += f" AND kind IN ('RESEARCH','TAIL_RESEARCH') AND {JOB_RESEARCH_DATE}=%s"
+            args.append(research_date)
         if status in FUNDAMENTAL_JOB_STATUS:
             where += " AND status IN (%s,%s)"
             args.extend((status, FUNDAMENTAL_JOB_STATUS[status]))
@@ -271,10 +278,20 @@ class MySQLStore:
         with self.cursor() as cursor:
             cursor.execute(f"SELECT COUNT(*) AS total FROM quant_analysis_job WHERE {where}", args)
             total = cursor.fetchone()["total"]
+            order = "researchDate DESC, create_time DESC, job_id DESC" if kind == "TAIL_RESEARCH" else "create_time DESC, job_id DESC"
             cursor.execute(f"""SELECT {JOB_COLUMNS} FROM quant_analysis_job WHERE {where}
-                ORDER BY create_time DESC, job_id DESC LIMIT %s OFFSET %s""",
+                ORDER BY {order} LIMIT %s OFFSET %s""",
                 (*args, size, (page - 1) * size))
             return {"list": [self._job(row) for row in cursor.fetchall()], "total": total}
+
+    def scheduled_research_parent(self, request_id: str, day: str, cutoff: datetime) -> dict | None:
+        """只接受在截止前已提交结果的同日系统主板研究。"""
+        with self.cursor(stage="read_tail_parent") as cursor:
+            cursor.execute(f"""SELECT {JOB_COLUMNS} FROM quant_analysis_job
+                WHERE owner_id='SYSTEM' AND request_id=%s AND kind='RESEARCH' AND status='SUCCEEDED'
+                  AND quality IN ('AVAILABLE','LIMITED') AND finished_time<=%s AND parameters->>'$.asOf'=%s""",
+                (request_id, utc(cutoff), day))
+            return self._job(cursor.fetchone())
 
     def rows(self, owner: str, job_id: str, section: str, page: int, size: int,
              strategy: str | None = None, symbol: str | None = None, keyword: str = "") -> dict:
@@ -681,16 +698,17 @@ class MySQLStore:
         if include_fundamentals:
             condition, args = "status IN ('RUNNING','QUEUED',%s,%s)", (FUND_QUEUE, FUND_RUN)
         else:
-            condition, args = f"status IN ('RUNNING','QUEUED') AND NOT {FUNDAMENTAL_JOB}", ()
+            condition, args = f"status IN ('RUNNING','QUEUED') AND NOT {FUNDAMENTAL_JOB} AND NOT {SCHEDULED_TAIL_JOB}", ()
         with self.cursor(stage="active_jobs" if include_fundamentals else "fundamentals_priority") as cursor:
             cursor.execute(f"SELECT 1 FROM quant_analysis_job WHERE {condition} LIMIT 1", args)
             return cursor.fetchone() is not None
 
-    def claim(self, *, fundamentals: bool = False) -> dict | None:
+    def claim(self, *, fundamentals: bool = False, scheduled_tail: bool = False) -> dict | None:
         """原子领取最早工作或恢复租约过期的工作。"""
-        with self.cursor(stage="claim_fundamentals" if fundamentals else "claim") as cursor:
+        stage = "claim_fundamentals" if fundamentals else ("claim_scheduled_tail" if scheduled_tail else "claim")
+        with self.cursor(stage=stage) as cursor:
             if fundamentals:
-                cursor.execute(f"""SELECT 1 FROM quant_analysis_job WHERE NOT {FUNDAMENTAL_JOB}
+                cursor.execute(f"""SELECT 1 FROM quant_analysis_job WHERE NOT {FUNDAMENTAL_JOB} AND NOT {SCHEDULED_TAIL_JOB}
                     AND status IN ('QUEUED','RUNNING') LIMIT 1""")
                 if cursor.fetchone() is not None:
                     return None
@@ -699,7 +717,8 @@ class MySQLStore:
                 job_type, args = FUNDAMENTAL_JOB, (FUND_QUEUE, FUND_RUN)
             else:
                 queued, running = "status='QUEUED'", "status='RUNNING'"
-                job_type, args = f"NOT {FUNDAMENTAL_JOB}", ()
+                job_type = SCHEDULED_TAIL_JOB if scheduled_tail else f"NOT {FUNDAMENTAL_JOB} AND NOT {SCHEDULED_TAIL_JOB}"
+                args = ()
                 queued += " AND (retry_not_before IS NULL OR retry_not_before<=UTC_TIMESTAMP(6))"
                 running += f""" AND (NOT {MARKET_COLLECTION} OR
                     TIMESTAMPADD(SECOND,{EXPIRED_RETRY_DELAY},lease_until)<=UTC_TIMESTAMP(6))"""
@@ -816,6 +835,31 @@ class MySQLStore:
                 (utc(retry_at), job["job_id"], job["worker_token"]))
             if changed != 1:
                 raise LeaseLostError("量化采集任务租约已失效")
+
+    def tail_state(self, job_id: str) -> dict:
+        """读取自动尾盘任务已经持久化的证据断点。"""
+        with self.cursor(stage="read_tail_progress") as cursor:
+            cursor.execute("""SELECT body FROM quant_analysis_row
+                WHERE job_id=%s AND section='tail_progress' AND row_index=0""", (job_id,))
+            row = cursor.fetchone()
+            return json.loads(row["body"]) if row is not None else {}
+
+    def save_tail_state(self, job: dict, state: dict, summary: dict, *, retry_at: datetime | None = None) -> None:
+        """同事务保存私有断点和可见进度，等待时立即归还租约。"""
+        with self.cursor(stage="write_tail_progress") as cursor:
+            self._lock_owner(cursor, job)
+            body = canonical(state)
+            cursor.execute("""INSERT INTO quant_analysis_row (job_id,section,row_index,body)
+                VALUES (%s,'tail_progress',0,%s) ON DUPLICATE KEY UPDATE body=%s""", (job["job_id"], body, body))
+            self._check_collection_owner(cursor, job)
+            values = (canonical(summary),)
+            if retry_at is not None:
+                change = "status='QUEUED',worker_token=NULL,lease_until=NULL,retry_not_before=%s,"
+                values += (utc(retry_at),)
+            else:
+                change = ""
+            cursor.execute(f"""UPDATE quant_analysis_job SET result=%s,{change}update_time=UTC_TIMESTAMP(6)
+                WHERE job_id=%s""", (*values, job["job_id"]))
 
     def relinquish(self, job: dict) -> None:
         """有效领取者可将低优先级任务立即交回队列。"""

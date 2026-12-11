@@ -1,8 +1,8 @@
 """用原短期研究和隔夜行情证据发布可重放的板块联合榜。"""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 import logging
 import re
 from statistics import fmean, median
@@ -12,12 +12,12 @@ from app.providers.akshare_quant import SW_SOURCE
 from app.quant.history import (
     SHANGHAI, SINA_SOURCE, adjusted_rows, date_text, normalize_daily, normalize_minute_window,
 )
-from app.quant.lease import LeaseLostError
+from app.quant.nightly_retry import FAILURE_MESSAGES, can_retry, reference_retry_at, source_issue
 from app.quant.research import _evidence_batches, _qualification, _restore_snapshot
 from app.quant.store import MySQLStore, PinnedSeries, Revision, digest, universe_key
 from app.quant.tail_signals import (
-    STRATEGY_VERSION, IndustryInput, StockInput, confirm_tail, decision_counts, market_context,
-    minute_ready, number, rank_daily, sector_tail_return,
+    STRATEGY_VERSION, SUPPORTED_STRATEGY_VERSIONS, IndustryInput, StockInput, confirm_tail, decision_counts,
+    market_context, minute_ready, number, rank_daily, sector_tail_return,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -25,6 +25,10 @@ BENCHMARK = "sh000300"
 SHANGHAI_INDEX = "sh000001"
 SW_DAY, SW_MEMBERS, SW_MINUTE = "SW_L1_DAILY", "SW_L1_MEMBERS", "SW_L1_MINUTE"
 MAIN_GROUP = "MAIN"
+# 申万 2021 行业分类标准的一级行业总数，用于识别分页不全的日报。
+SW_LEVEL_ONE_COUNT = 31
+REPORT_FIRST_CHECK = time(17, 30)
+RETURN_OFFSETS = (21, 6, 2, 1)
 
 
 @dataclass(frozen=True)
@@ -45,7 +49,7 @@ def _stock_input(proof: dict, risk: str | None, conflict: str | None, daily: lis
         return StockInput("EXEMPT")
     if conflict or proof.get("listed") is not True or proof.get("suspended") is not False or proof.get("st") is not False:
         return StockInput("UNKNOWN")
-    by_day = {row.trade_date: {**row.body, "time": row.trade_date} for row in daily}
+    by_day = {row.trade_date: {**row.body, "time": row.trade_date, "dailySource": row.source} for row in daily}
     bar = by_day.get(dates[-1])
     ret = None
     if len(dates) >= 2 and all(day in by_day for day in dates[-2:]):
@@ -166,116 +170,477 @@ def _latest(series, kind: str, symbol: str, day: str, cutoff: datetime, store) -
     return rows[-1] if rows else None
 
 
+@dataclass(frozen=True)
+class EvidenceKey:
+    """研究日内可以独立补采的行情证据。"""
+
+    series: str
+    kind: str
+    symbol: str
+    day: str
+    source: str
+
+
+def _report_key(day: str) -> EvidenceKey:
+    return EvidenceKey(SW_DAY, "MARKET", "", day, SW_SOURCE)
+
+
+def _complete_report(body: dict) -> bool:
+    return len(body) == SW_LEVEL_ONE_COUNT
+
+
+def _prefetched_industry_minute(body: list[dict]) -> bool:
+    points = {datetime.fromisoformat(row["time"]).time() for row in body}
+    return time(14, 30) in points and any(time(14, 57) <= point <= time(15) for point in points)
+
+
+def _metadata(key: EvidenceKey, revision: Revision | None, *, status: str,
+              reason: str | None = None) -> dict:
+    points = revision.body if revision and isinstance(revision.body, list) else ()
+    latest = points[-1].get("time") if points and isinstance(points[-1], dict) else None
+    return {"series": key.series, "symbol": key.symbol, "tradeDate": key.day, "status": status,
+            "revisionId": revision.revision_id if revision else None,
+            "observedAt": revision.captured_at if revision else None,
+            "returnedTradeDate": key.day if revision and key.series != SW_MEMBERS else None,
+            "latestPoint": latest, "reason": reason}
+
+
+def _returned_metadata(key: EvidenceKey, records: list[dict], observed: datetime) -> dict:
+    """记录上游实际返回的日期与时点，成员快照没有可冒充交易日的源字段。"""
+    date_field = {SW_DAY: "发布日期", SW_MINUTE: "日期", "MINUTE1": "day", "DAILY": "date"}.get(key.series)
+    if date_field is None:
+        return {"observedAt": observed.isoformat(), "returnedTradeDate": None, "latestPoint": None}
+    dates, points = set(), defaultdict(list)
+    for row in records:
+        raw = str(row.get(date_field, "")) if isinstance(row, dict) else ""
+        try:
+            stamp = date_text(raw[:10])
+            point = (time.fromisoformat(str(row.get("时间", ""))) if key.series == SW_MINUTE
+                     else datetime.fromisoformat(raw).time() if key.series == "MINUTE1" else None)
+        except ValueError:
+            continue
+        dates.add(stamp)
+        if point is not None:
+            points[stamp].append(point)
+    returned = key.day if key.day in dates else max(dates, default=None)
+    latest = datetime.combine(date.fromisoformat(returned), max(points[returned]), SHANGHAI) if points[returned] else None
+    return {"observedAt": observed.isoformat(), "returnedTradeDate": returned,
+            "latestPoint": latest.isoformat() if latest else None}
+
+
+def _coverage(state: dict) -> list[dict]:
+    entries = list(state.get("reportEvidence", {}).values())
+    for group in state.get("industryEvidence", {}).values():
+        entries.extend(group.values())
+    entries.extend(state.get("stockEvidence", {}).values())
+    entries.extend(state.get("indexEvidence", {}).values())
+    return sorted(entries, key=lambda row: (row["series"], row["symbol"], row["tradeDate"]))
+
+
+def _retry(details: dict, previous: dict, issue: dict, observed: datetime, cutoff: datetime) -> dict:
+    first = datetime.fromisoformat(previous["firstGapAt"]) if previous.get("firstGapAt") else observed
+    when = reference_retry_at(first, observed, [issue]) if can_retry(issue) else None
+    deferred = previous.get("deferredCooldown", False)
+    if when is None and not deferred and can_retry(issue) and issue.get("notBefore"):
+        expires = datetime.fromisoformat(issue["notBefore"])
+        # 冷却期可能超过全部常规复查时点，只在实际到期后补一次。
+        if observed < expires < cutoff:
+            when, deferred = expires, True
+    details.update(issue, firstGapAt=first.isoformat(), retryAt=when.isoformat() if when and when < cutoff else None)
+    if deferred:
+        details["deferredCooldown"] = True
+    return details
+
+
+def _retry_due(records, cutoff: datetime) -> str | None:
+    dates = [datetime.fromisoformat(row["retryAt"]) for row in records if row.get("retryAt")]
+    when = min(dates, default=None)
+    return when.isoformat() if when is not None and when < cutoff else None
+
+
 class TailResearch:
     """分阶段收集联合候选需要的最小来源集合，归档后只从冻结输入计算。"""
 
-    def __init__(self, store: MySQLStore, provider) -> None:
+    def __init__(self, store: MySQLStore, provider, *, clock: Callable[[], datetime] | None = None) -> None:
         self.store = store
         self.provider = provider
+        self.clock = clock or (lambda: datetime.now(SHANGHAI))
 
-    def _capture(self, job: dict, series: str, kind: str, symbol: str, day: str, source: str,
-                 fetch: Callable, transform: Callable, *, refresh: Callable | None = None) -> Revision | None:
-        requested = datetime.now(SHANGHAI)
-        archived = _latest(series, kind, symbol, day, requested, self.store)
-        if archived is not None and (refresh is None or not refresh(archived.body)):
-            return archived
-        if self.provider is None:
-            return archived
+    @staticmethod
+    def _checkpoint(job: dict, state: dict) -> None:
+        if checkpoint := job.get("tail_checkpoint"):
+            checkpoint(state)
+
+    def _archived(self, key: EvidenceKey, cutoff: datetime, prior: PinnedSeries | None = None,
+                  *, valid: Callable = bool) -> Revision | None:
+        if prior is not None:
+            original = _latest(key.series, key.kind, key.symbol, key.day, cutoff, prior)
+            if self._usable(key, original, cutoff) and valid(original.body):
+                return original
+        revision = _latest(key.series, key.kind, key.symbol, key.day, cutoff, self.store)
+        return revision if self._usable(key, revision, cutoff) else None
+
+    @staticmethod
+    def _usable(key: EvidenceKey, revision: Revision | None, cutoff: datetime) -> bool:
+        if revision is None or revision.source != key.source:
+            return False
+        captured = datetime.fromisoformat(revision.captured_at)
+        return captured <= cutoff and (key.series != SW_MEMBERS or captured.astimezone(
+            SHANGHAI).date().isoformat() == key.day)
+
+    def _capture(self, job: dict, key: EvidenceKey, cutoff: datetime, fetch: Callable,
+                 normalize: Callable, *, valid: Callable = bool, prior: PinnedSeries | None = None,
+                 allow_fetch: bool = True, provisional: bool = False,
+                 invalid_reason: str = "资料尚未通过核验", previous: dict | None = None,
+                 timed_retry: bool = True) -> tuple[Revision | None, dict]:
+        now = self.clock()
+        archived = self._archived(key, min(now, cutoff), prior, valid=valid)
+        status = "PREFETCHED" if provisional else "READY"
+        if archived is not None and valid(archived.body):
+            return archived, _metadata(key, archived, status=status,
+                                       reason="等待同日申万日报正式收盘确认" if provisional else None)
+        if key.series == SW_MEMBERS and now.astimezone(SHANGHAI).date().isoformat() != key.day:
+            return None, _metadata(key, None, status="MISSING", reason="当前成分接口无法回溯研究日")
+        previous = previous or {}
+        if not allow_fetch or self.provider is None or now >= cutoff:
+            reason = "等待正式日报复查时点" if not allow_fetch else "截止前缺少可核验来源证据"
+            return archived, previous or _metadata(key, archived, status="MISSING", reason=reason)
+        if timed_retry and previous.get("firstGapAt"):
+            due = previous.get("retryAt")
+            if not due or datetime.fromisoformat(due) > now:
+                return archived, previous
+
+        budget = min(getattr(self.provider, "timeout_seconds", 15) + 17, (cutoff - now).total_seconds())
+        details = _metadata(key, archived, status="MISSING")
         try:
-            function, records = fetch()
-            body = transform(records)
-            if not body:
-                raise ValueError("数据源未返回该交易日的证据")
-        except LeaseLostError:
-            raise
+            function, records = fetch(budget)
         except Exception as exc:
-            LOGGER.warning("尾盘研究源证据不可用 series=%s symbol=%s day=%s type=%s",
-                           series, symbol, day, type(exc).__name__)
-            return archived
-        observed = datetime.now(SHANGHAI)
-        if series == SW_MEMBERS and observed.date().isoformat() != day:
-            return archived
-        refs = self.store.save_series(series, kind, symbol, {day: body}, source, function, observed, job=job)
-        return _latest(series, kind, symbol, day, observed, self.store.pinned(refs))
+            observed = self.clock()
+            issue = source_issue(exc, observed)
+            reason = ("上游尚未返回研究日资料" if issue["code"] == "MISSING_TRADE_DATE"
+                      else FAILURE_MESSAGES[issue["code"]])
+            details.update(observedAt=observed.isoformat(), reason=reason)
+            LOGGER.warning("尾盘研究源证据不可用 series=%s symbol=%s day=%s code=%s",
+                           key.series, key.symbol, key.day, issue["code"])
+            return archived, _retry(details, previous, issue, observed, cutoff) if timed_retry else details
 
-    def _freeze(self, job: dict, base: PinnedSeries, parent: dict, short: list[dict]) -> dict:
-        day, source = job["parameters"]["asOf"], parent["result"]
-        source_cutoff = datetime.fromisoformat(source["signalAt"])
-        daily = _daily_inputs(base, day, source_cutoff, source.get("universeRevisionId"))
+        observed = self.clock()
+        if not isinstance(records, list):
+            details.update(observedAt=observed.isoformat(), reason="来源结果格式无效")
+            return archived, (_retry(details, previous, {"code": "FORMAT"}, observed, cutoff)
+                              if timed_retry else details)
+        details.update(_returned_metadata(key, records, observed))
+        if observed > cutoff:
+            details["reason"] = "数据源在证据截止后返回"
+            return archived, details
+        if key.series == SW_MEMBERS and observed.astimezone(SHANGHAI).date().isoformat() != key.day:
+            details["reason"] = "成分接口在研究日结束后返回"
+            return archived, details
+        if not records or key.series != SW_MEMBERS and details["returnedTradeDate"] != key.day:
+            details["reason"] = "上游尚未返回研究日资料"
+            return archived, (_retry(details, previous, {"code": "MISSING_TRADE_DATE"}, observed, cutoff)
+                              if timed_retry else details)
+        try:
+            body = normalize(records)
+            if not body or not valid(body):
+                details["reason"] = invalid_reason
+                issue = {"code": "MISSING_TRADE_DATE"} if key.series in (SW_MINUTE, "MINUTE1") else {"code": "FORMAT"}
+                return archived, _retry(details, previous, issue, observed, cutoff) if timed_retry else details
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            details["reason"] = "来源字段无效或缺少同日记录"
+            LOGGER.warning("尾盘研究证据未通过核验 series=%s symbol=%s day=%s type=%s",
+                           key.series, key.symbol, key.day, type(exc).__name__)
+            return archived, (_retry(details, previous, {"code": "FORMAT"}, observed, cutoff)
+                              if timed_retry else details)
+
+        refs = self.store.save_series(key.series, key.kind, key.symbol, {key.day: body},
+                                      key.source, function, observed, job=job)
+        revision = _latest(key.series, key.kind, key.symbol, key.day, cutoff, self.store.pinned(refs))
+        if revision is None or not valid(revision.body):
+            details["reason"] = invalid_reason
+            return archived, details
+        return revision, _metadata(key, revision, status=status,
+                                   reason="等待同日申万日报正式收盘确认" if provisional else None)
+
+    def _report(self, job: dict, state: dict, day: str, cutoff: datetime, prior: PinnedSeries | None = None,
+                *, allow_fetch: bool = True, timed_retry: bool = True) -> Revision | None:
+        entries = state.setdefault("reportEvidence", {})
+        revision, details = self._capture(job, _report_key(day), cutoff,
+            lambda budget: self.provider.industry_daily(day, day, budget=budget),
+            lambda rows: _report_day(rows, day), valid=_complete_report, prior=prior, allow_fetch=allow_fetch,
+            invalid_reason="申万一级行业日报不完整", timed_retry=timed_retry, previous=entries.get(day))
+        entries[day] = details
+        return revision if details["status"] == "READY" else None
+
+    def _catalog(self, job: dict, state: dict, previous_day: str | None, cutoff: datetime) -> Revision | None:
+        if previous_day is None:
+            return None
+        visible = min(self.clock(), cutoff)
+        search = previous_day
+        while search:
+            candidates = self.store.series(SW_DAY, "MARKET", "", search, search, visible, anchor=True)
+            verified = next((row for row in reversed(candidates)
+                             if row.source == SW_SOURCE and _complete_report(row.body)), None)
+            if verified is not None:
+                return verified
+            search = (date.fromisoformat(candidates[0].trade_date) - timedelta(days=1)).isoformat() if candidates else None
+        return self._report(job, state, previous_day, cutoff)
+
+    @staticmethod
+    def _industry_counts(state: dict, cutoff: datetime) -> None:
+        entries = state.get("industryEvidence", {})
+        codes = state.get("industryCodes", ())
+        state["industryTotal"] = len(codes) or SW_LEVEL_ONE_COUNT
+        state["industryReady"] = sum(
+            all(entries.get(code, {}).get(item, {}).get("status") == "READY" for item in ("members", "minute"))
+            for code in codes
+        )
+        observations = [row for code in codes for row in entries.get(code, {}).values()]
+        if not codes:
+            observations.extend(state.get("reportEvidence", {}).values())
+        state["industryRetryAt"] = _retry_due(observations, cutoff)
+
+    def _industry_tail(self, job: dict, state: dict, code: str, close: float | None,
+                       cutoff: datetime, prior: PinnedSeries | None, version: str) -> None:
+        day = job["parameters"]["asOf"]
+        evidence = state.setdefault("industryEvidence", {}).setdefault(code, {})
+        valid = (_prefetched_industry_minute if close is None
+                 else lambda bars: sector_tail_return(bars, close, version=version) is not None)
+        _, evidence["minute"] = self._capture(job, EvidenceKey(SW_MINUTE, "INDEX", code, day, SW_SOURCE),
+            cutoff, lambda budget: self.provider.industry_minute(code, budget=budget),
+            lambda rows: _industry_minute(rows, day, code), valid=valid, prior=prior, provisional=close is None,
+            invalid_reason="申万行业分时缺少尾盘时点或未通过正式收盘核验", previous=evidence.get("minute"))
+        self._industry_counts(state, cutoff)
+        self._checkpoint(job, state)
+
+    def stage_industry(self, job: dict, state: dict, previous_day: str | None, cutoff: datetime, *,
+                       prior: PinnedSeries | None = None, version: str = STRATEGY_VERSION,
+                       prefetch: bool = True) -> dict:
+        """预取当日申万成分、尾盘分时，并用当日报正式收盘核验。"""
+        day = job["parameters"]["asOf"]
+        now = self.clock().astimezone(SHANGHAI)
+        can_request_report = job.get("tail_formal_check", True) and now >= datetime.combine(
+            date.fromisoformat(day), REPORT_FIRST_CHECK, SHANGHAI)
+        formal = self._report(job, state, day, cutoff, prior, allow_fetch=can_request_report, timed_retry=False)
+        if formal is not None:
+            state.update(industryCodes=sorted(formal.body), industrySourceTradeDate=day)
+        elif not state.get("industryCodes"):
+            catalog = self._catalog(job, state, previous_day, cutoff)
+            if catalog is not None:
+                state.update(industryCodes=sorted(catalog.body), industrySourceTradeDate=catalog.trade_date)
+        self._industry_counts(state, cutoff)
+        self._checkpoint(job, state)
+
+        for code in state.get("industryCodes", ()):
+            if self.clock() >= cutoff:
+                break
+            evidence = state.setdefault("industryEvidence", {}).setdefault(code, {})
+            _, evidence["members"] = self._capture(job, EvidenceKey(SW_MEMBERS, "INDEX", code, day, SW_SOURCE),
+                cutoff, lambda budget: self.provider.industry_members(code, budget=budget),
+                lambda rows: _industry_members(rows, day), prior=prior, previous=evidence.get("members"))
+            self._industry_counts(state, cutoff)
+            self._checkpoint(job, state)
+            if prefetch and self.clock() < cutoff:
+                close = formal.body[code]["close"] if formal is not None else None
+                self._industry_tail(job, state, code, close, cutoff, prior, version)
+        return state
+
+    def _base(self, job: dict, parent: dict) -> tuple[dict, PinnedSeries, DailyInputs, list[dict], dict]:
+        day, source = job["parameters"]["asOf"], parent.get("result") or {}
+        if parent["kind"] != "RESEARCH" or parent["status"] != "SUCCEEDED" or source.get("asOf") != day:
+            raise ValueError("无法核验同交易日的原系统短期研究")
+        owner, parent_id = job["owner_id"], parent["jobId"]
+        base = self.store.tail_base_series(self.store.evidence_ids(owner, parent_id), day)
+        daily = _daily_inputs(base, day, datetime.fromisoformat(source["signalAt"]), source.get("universeRevisionId"))
         market = market_context(daily.stocks, daily.benchmark)
         if daily.missing_universe:
             market.update(marketStatus="UNVERIFIED", marketReason="父研究市场范围或日历存在证据缺口")
-        refs = {row.revision_id for revisions in base.indexed.values() for row in revisions}
-        report, members = {}, {}
+        return source, base, daily, self.store.overnight_candidates(owner, parent_id), market
 
-        def include(revision):
-            if revision:
+    def _industry_inputs(self, day: str, dates: list[str], cutoff: datetime,
+                         prior: PinnedSeries | None = None) -> tuple[dict, dict, set[int]]:
+        report, members, refs = {}, {}, set()
+        for offset in RETURN_OFFSETS:
+            if len(dates) >= offset:
+                stamp = dates[-offset]
+                revision = self._archived(_report_key(stamp), cutoff, prior, valid=_complete_report)
+                if revision is not None and _complete_report(revision.body):
+                    report[stamp] = revision.body
+                    refs.add(revision.revision_id)
+        for code in report.get(day, {}):
+            revision = self._archived(EvidenceKey(SW_MEMBERS, "INDEX", code, day, SW_SOURCE), cutoff, prior)
+            if revision is not None and revision.body:
+                members[code] = revision.body
                 refs.add(revision.revision_id)
-                return revision.body
-            return None
+        return report, members, refs
 
-        if len(daily.dates) >= 2:
-            include(self._capture(job, "DAILY", "INDEX", SHANGHAI_INDEX, daily.dates[-2], SINA_SOURCE,
-                lambda: self.provider.history("INDEX", SHANGHAI_INDEX, daily.dates[-2], day),
-                lambda rows: normalize_daily("INDEX", daily.dates[-2], daily.dates[-2], rows)[0]))
-            include(self._capture(job, "DAILY", "INDEX", SHANGHAI_INDEX, day, SINA_SOURCE,
-                lambda: self.provider.history("INDEX", SHANGHAI_INDEX, day, day),
-                lambda rows: normalize_daily("INDEX", day, day, rows)[0]))
-
-        if market["marketStatus"] == "READY" and short:
-            for offset in (21, 6, 2, 1):
-                if len(daily.dates) < offset:
-                    continue
-                stamp = daily.dates[-offset]
-                revision = self._capture(job, SW_DAY, "MARKET", "", stamp, SW_SOURCE,
-                    lambda: self.provider.industry_daily(stamp, stamp), lambda rows: _report_day(rows, stamp))
-                report[stamp] = include(revision) or {}
-            # 比较组在当日涨跌筛选前冻结，因此逐个验证当日行业归属。
-            for code in sorted(report.get(day, {})):
-                if datetime.now(SHANGHAI).date().isoformat() != day:
-                    revision = _latest(SW_MEMBERS, "INDEX", code, day, datetime.now(SHANGHAI), self.store)
-                else:
-                    revision = self._capture(job, SW_MEMBERS, "INDEX", code, day, SW_SOURCE,
-                        lambda: self.provider.industry_members(code), lambda rows: _industry_members(rows, day))
-                if revision:
-                    members[code] = include(revision)
-            industries = _observed_industries(report, members, daily.dates)
-            candidates = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market)
-            eligible = [row for row in candidates if row.get("sectorQualified")]
+    def stage_stocks(self, job: dict, state: dict, parent: dict, cutoff: datetime, *,
+                     prior: PinnedSeries | None = None, repair_industry: bool = False,
+                     version: str = STRATEGY_VERSION) -> dict:
+        """基于同日父研究与申万行业证据，仅收集合格证券的收盘分钟。"""
+        day = job["parameters"]["asOf"]
+        _, _, daily, short, market = self._base(job, parent)
+        state.update(stockReady=0, stockTotal=0, stockRetryAt=None)
+        if market["marketStatus"] != "READY" or not short:
+            self._checkpoint(job, state)
+            return state
+        for offset in RETURN_OFFSETS[:-1]:
+            if len(daily.dates) >= offset and self.clock() < cutoff:
+                self._report(job, state, daily.dates[-offset], cutoff, prior)
+                self._checkpoint(job, state)
+        report, members, _ = self._industry_inputs(day, daily.dates, min(self.clock(), cutoff), prior)
+        industries = _observed_industries(report, members, daily.dates)
+        ranked = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market)
+        eligible = sorted((row for row in ranked if row.get("sectorQualified")),
+                          key=lambda row: row["sectorQualifiedRank"])
+        if repair_industry:
             for code in sorted({row["industryCode"] for row in eligible}):
-                include(self._capture(job, SW_MINUTE, "INDEX", code, day, SW_SOURCE,
-                    lambda: self.provider.industry_minute(code), lambda rows: _industry_minute(rows, day, code)))
-            for candidate in sorted(eligible, key=lambda row: row["sectorQualifiedRank"]):
-                symbol = candidate["symbol"]
-                include(self._capture(job, "MINUTE1", "STOCK", symbol, day, SINA_SOURCE,
-                    lambda: self.provider.minute("STOCK", symbol, 1),
-                    lambda rows: normalize_minute_window([row for row in rows if str(row["day"])[:10] == day]).get(day),
-                    refresh=lambda bars: not minute_ready(bars, daily.stocks[symbol].daily_bar)))
+                self._industry_tail(job, state, code, report[day][code]["close"], cutoff, prior, version)
+        entries = state.setdefault("stockEvidence", {})
+        scopes = {entry["symbol"] for entry in eligible}
+
+        def update_retry() -> None:
+            requests = [item for symbol, item in entries.items() if symbol in scopes]
+            requests.extend(item for stamp, item in state.get("reportEvidence", {}).items() if stamp != day)
+            requests.extend(state.get("indexEvidence", {}).values())
+            state["stockRetryAt"] = _retry_due(requests, cutoff)
+
+        state["stockTotal"] = len(eligible)
+        state["stockReady"] = sum(entries.get(row["symbol"], {}).get("status") == "READY" for row in eligible)
+        update_retry()
+        self._checkpoint(job, state)
+
+        for row in eligible:
+            if self.clock() >= cutoff:
+                break
+            symbol = row["symbol"]
+            was_ready = entries.get(symbol, {}).get("status") == "READY"
+            _, details = self._capture(job, EvidenceKey("MINUTE1", "STOCK", symbol, day, SINA_SOURCE),
+                cutoff, lambda budget: self.provider.minute("STOCK", symbol, 1, budget=budget),
+                lambda rows: normalize_minute_window([row for row in rows if str(row["day"])[:10] == day]).get(day),
+                valid=lambda bars: minute_ready(bars, daily.stocks[symbol].daily_bar), prior=prior,
+                invalid_reason="个股分钟未通过同日收盘量价或分时均价核验", previous=entries.get(symbol))
+            entries[symbol] = details
+            state["stockReady"] += (details["status"] == "READY") - was_ready
+            update_retry()
+            self._checkpoint(job, state)
+
+        indices = state.setdefault("indexEvidence", {})
+        for stamp in daily.dates[-2:]:
+            if self.clock() >= cutoff:
+                break
+            _, details = self._capture(job, EvidenceKey("DAILY", "INDEX", SHANGHAI_INDEX, stamp, SINA_SOURCE),
+                cutoff, lambda budget: self.provider.history("INDEX", SHANGHAI_INDEX, stamp, stamp, budget=budget),
+                lambda rows: normalize_daily("INDEX", stamp, stamp, rows)[0], prior=prior, previous=indices.get(stamp))
+            indices[stamp] = details
+            update_retry()
+            self._checkpoint(job, state)
+        return state
+
+    def staged_rows(self, state: dict, day: str, cutoff: datetime) -> dict[str, list[dict]]:
+        """封存阶段覆盖和已可见修订，原短期研究缺失时也保留已采证据。"""
+        coverage = [dict(row) for row in _coverage(state) if row["tradeDate"] <= day]
+        candidates = sorted({row["revisionId"] for row in coverage if row["revisionId"] is not None})
+        refs = set()
+        if candidates:
+            pinned = self.store.pinned(candidates)
+            for revisions in pinned.indexed.values():
+                refs.update(row.revision_id for row in revisions if row.trade_date <= day
+                            and datetime.fromisoformat(row.available_at) <= cutoff
+                            and datetime.fromisoformat(row.captured_at) <= cutoff)
+        for row in coverage:
+            if row["revisionId"] is not None and row["revisionId"] not in refs:
+                row.update(revisionId=None, status="MISSING", reason="证据在本批截止后可见")
+        return {"coverage": coverage, "evidence": _evidence_batches(sorted(refs))}
+
+    def freeze_scheduled(self, job: dict, state: dict, parent: dict, cutoff: datetime, *,
+                         prior: PinnedSeries | None = None, version: str = STRATEGY_VERSION) -> dict:
+        """只组装截止前已归档的证据，调用者负责冻结及发布。"""
+        day = job["parameters"]["asOf"]
+        source, base, daily, short, market = self._base(job, parent)
+        if datetime.fromisoformat(source["signalAt"]) > cutoff:
+            raise ValueError("原短期研究超出本批证据截止")
+        refs = {row.revision_id for revisions in base.indexed.values() for row in revisions}
+        staged = self.staged_rows(state, day, cutoff)
+        coverage = staged["coverage"]
+        audited = {value for batch in staged["evidence"] for value in batch["revisionIds"]}
+        if prior is None:
+            checked_ids = {item["revisionId"] for item in coverage
+                           if item["status"] in {"READY", "PREFETCHED"} and item["revisionId"] is not None}
+            prior = self.store.pinned(sorted(checked_ids)) if checked_ids else None
+        report, members, industry_refs = self._industry_inputs(day, daily.dates, cutoff, prior)
+        refs.update(industry_refs)
+        ranked = rank_daily(short, daily.stocks, _observed_industries(report, members, daily.dates),
+                            daily.benchmark, daily.benchmark_20d, market)
+        eligible = [row for row in ranked if row.get("sectorQualified")]
+        for symbol in sorted({row["symbol"] for row in eligible}):
+            revision = self._archived(EvidenceKey("MINUTE1", "STOCK", symbol, day, SINA_SOURCE), cutoff, prior,
+                                     valid=lambda bars: minute_ready(bars, daily.stocks[symbol].daily_bar))
+            if revision is not None:
+                refs.add(revision.revision_id)
+        for code, row in report.get(day, {}).items():
+            revision = self._archived(EvidenceKey(SW_MINUTE, "INDEX", code, day, SW_SOURCE), cutoff, prior,
+                                      valid=lambda bars: sector_tail_return(bars, row["close"], version=version) is not None)
+            if revision is not None:
+                refs.add(revision.revision_id)
+        for stamp in daily.dates[-2:]:
+            revision = self._archived(EvidenceKey("DAILY", "INDEX", SHANGHAI_INDEX, stamp, SINA_SOURCE), cutoff, prior)
+            if revision is not None:
+                refs.add(revision.revision_id)
         return {"sourceJobId": parent["jobId"], "sourceDataVersion": source["dataVersion"], "asOf": day,
-                "sourceCutoff": source_cutoff.isoformat(), "evidenceCutoff": datetime.now(SHANGHAI).isoformat(),
-                "universeRevisionId": source.get("universeRevisionId"), "strategyVersion": STRATEGY_VERSION,
-                "replayDataFrom": daily.dates[0] if daily.dates else day,
-                "revisionIds": sorted(refs)}
+                "sourceCutoff": source["signalAt"], "evidenceCutoff": cutoff.isoformat(),
+                "universeRevisionId": source.get("universeRevisionId"), "strategyVersion": version,
+                "replayDataFrom": daily.dates[0] if daily.dates else day, "revisionIds": sorted(refs),
+                "auditRevisionIds": sorted(audited - refs), "coverage": coverage}
 
     def run(self, job: dict) -> tuple[str, dict, dict]:
-        """关联父研究，冻结证据，按固定版本生成联合榜。"""
-        frozen = job.get("run_input")
+        """为已有父研究记录的队列任务冻结证据，恢复时只读取原始快照。"""
         owner, parent_id = job["owner_id"], job["parameters"]["sourceJobId"]
         parent = self.store.get(owner, parent_id)
-        meta = (parent or {}).get("result") or {}
-        if (parent is None or parent["kind"] != "RESEARCH" or parent["status"] != "SUCCEEDED"
-                or meta.get("asOf") != job["parameters"]["asOf"]):
+        if parent is None:
             raise ValueError("无法核验原系统短期研究")
-        short = self.store.overnight_candidates(owner, parent_id)
+        frozen = job.get("run_input")
         if frozen is None:
-            base_ids = self.store.evidence_ids(owner, parent_id)
-            frozen = self._freeze(job, self.store.tail_base_series(base_ids, meta["asOf"]), parent, short)
+            cutoff = datetime.max.replace(tzinfo=SHANGHAI)
+            _, _, daily, _, _ = self._base(job, parent)
+            previous = daily.dates[-2] if len(daily.dates) >= 2 else None
+            state = self.stage_industry(job, {}, previous, cutoff, prefetch=False)
+            self.stage_stocks(job, state, parent, cutoff, repair_industry=True)
+            frozen = self.freeze_scheduled(job, state, parent, self.clock())
             self.store.freeze_run_input(job, frozen)
-        return self.compute(frozen, short)
+        return self.compute(frozen, self.store.overnight_candidates(owner, parent_id))
+
+    def repair(self, job: dict, prior: dict, original: dict | None, parent: dict) -> tuple[str, dict, dict]:
+        """复用原批次有效证据，只补研究日的缺口并另存冻结版本。"""
+        prior_result = prior.get("result") or {}
+        day = (original or {}).get("asOf") or prior_result.get("asOf") or prior.get("researchDate")
+        repair_job = {**job, "parameters": {**job["parameters"], "asOf": date_text(day)}}
+        source, _, daily, short, _ = self._base(repair_job, parent)
+        if original and (original["sourceJobId"] != parent["jobId"] or original["sourceDataVersion"] != source["dataVersion"]):
+            raise ValueError("补充证据须使用原短期研究及数据版本")
+        frozen = job.get("run_input")
+        if frozen is None:
+            retained_ids = (original["revisionIds"] if original
+                            else self.store.evidence_ids(job["owner_id"], prior["jobId"]))
+            retained = self.store.pinned(retained_ids) if retained_ids else None
+            version = (original or {}).get("strategyVersion", STRATEGY_VERSION)
+            cutoff = datetime.max.replace(tzinfo=SHANGHAI)
+            previous = daily.dates[-2] if len(daily.dates) >= 2 else None
+            state = self.stage_industry(repair_job, {}, previous, cutoff, prior=retained, version=version,
+                                        prefetch=False)
+            self.stage_stocks(repair_job, state, parent, cutoff, prior=retained, repair_industry=True, version=version)
+            frozen = self.freeze_scheduled(repair_job, state, parent, self.clock(), prior=retained, version=version)
+            self.store.freeze_run_input(job, frozen)
+        quality, result, rows = self.compute(frozen, short)
+        result.update(repairedFromJobId=prior["jobId"],
+                      originalEvidenceCutoff=(original or {}).get("evidenceCutoff", prior_result.get("evidenceCutoff")),
+                      originalSignalAt=prior_result.get("signalAt"))
+        return quality, result, rows
 
     def compute(self, frozen: dict, short: list[dict]) -> tuple[str, dict, dict]:
         """统一使用冻结修订计算，重放过程无需请求任何行情。"""
-        if frozen["strategyVersion"] != STRATEGY_VERSION:
+        version_id = frozen["strategyVersion"]
+        if version_id not in SUPPORTED_STRATEGY_VERSIONS:
             raise ValueError("隔夜联合研究策略版本不可重放")
         day = frozen["asOf"]
         cutoff = datetime.fromisoformat(frozen["evidenceCutoff"])
@@ -286,7 +651,7 @@ class TailResearch:
             market.update(marketStatus="UNVERIFIED", marketReason="父研究市场范围或日历存在证据缺口")
         report, members, minutes, tails = {}, {}, {}, {}
         for (series, kind, symbol) in pinned.indexed:
-            if series == SW_DAY:
+            if series == SW_DAY and daily.dates:
                 for revision in pinned.series(series, kind, symbol, daily.dates[0], day, cutoff):
                     report[revision.trade_date] = revision.body
             elif series in (SW_MEMBERS, "MINUTE1", SW_MINUTE):
@@ -297,13 +662,17 @@ class TailResearch:
                 target[symbol] = revision.body
         industries = _observed_industries(report, members, daily.dates)
         rows = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market)
-        tail_returns = {code: sector_tail_return(points, report[day][code]["close"])
+        tail_returns = {code: sector_tail_return(points, report[day][code]["close"], version=version_id)
                         for code, points in tails.items() if code in report.get(day, {})}
-        candidates = confirm_tail(rows, daily.stocks, minutes, tail_returns)
+        candidates = confirm_tail(rows, daily.stocks, minutes, tail_returns, version=version_id)
         counts = decision_counts(candidates)
         reasons = [market["marketReason"]] if market["marketReason"] else []
         if counts["unverifiedCount"] and not reasons:
-            reasons.append("部分候选缺少行业、同业或尾盘证据")
+            if version_id == STRATEGY_VERSION:
+                gaps = Counter(row["reason"] for row in candidates if row["decision"] == "UNVERIFIED")
+                reasons.extend(f"{reason}（{count}只）" for reason, count in sorted(gaps.items()))
+            else:
+                reasons.append("部分候选缺少行业、同业或尾盘证据")
         if not counts["selectedCount"] and not reasons:
             reasons.append("无满足联合选股条件的候选")
         auxiliary = {}
@@ -316,6 +685,10 @@ class TailResearch:
             "LIMITED" if counts["unverifiedCount"] else "AVAILABLE")
         result = {"sourceJobId": frozen["sourceJobId"], "asOf": day, "replayDataFrom": frozen["replayDataFrom"],
                   "evidenceCutoff": cutoff.isoformat(), "universeRevisionId": daily.universe_revision_id,
-                  "assetType": "STOCK", "group": MAIN_GROUP, "strategyVersion": STRATEGY_VERSION,
+                  "assetType": "STOCK", "group": MAIN_GROUP, "strategyVersion": version_id,
                   "dataVersion": version, "reasons": reasons, **market, **auxiliary, **counts}
-        return quality, result, {"candidates": candidates, "evidence": _evidence_batches(frozen["revisionIds"])}
+        collected = sorted({*frozen["revisionIds"], *frozen.get("auditRevisionIds", ())})
+        rows = {"candidates": candidates, "evidence": _evidence_batches(collected)}
+        if "coverage" in frozen:
+            rows["coverage"] = frozen["coverage"]
+        return quality, result, rows
