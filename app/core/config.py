@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass, field
+from datetime import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Mapping
@@ -9,6 +10,8 @@ from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from pydantic import SecretStr
 from dotenv import dotenv_values
+
+from app.quant.tail_signals import DEFAULT_MINUTE_POLICY, MinutePolicy
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,7 @@ class Settings:
     quant_mysql_password: SecretStr = field(default_factory=lambda: SecretStr(""), repr=False)
     quant_deepseek_key: SecretStr = field(default_factory=lambda: SecretStr(""), repr=False)
     quant_deepseek_model: str = "deepseek-flash"
+    quant_tail_minute_policy: MinutePolicy = DEFAULT_MINUTE_POLICY
     monitor_enabled: bool = True
     quant_enabled: bool = True
 
@@ -118,6 +122,11 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         quant_mysql_password=SecretStr(values.get("QUANT_MYSQL_PASSWORD", "")),
         quant_deepseek_key=SecretStr(values.get("QUANT_DEEPSEEK_API_KEY", "")),
         quant_deepseek_model=values.get("QUANT_DEEPSEEK_MODEL", "deepseek-flash"),
+        quant_tail_minute_policy=MinutePolicy(
+            time.fromisoformat(values.get("QUANT_TAIL_EARLIEST_ANCHOR", "14:25")),
+            int(values.get("QUANT_TAIL_MAX_MISSING_CONTINUOUS", "2")),
+            int(values.get("QUANT_TAIL_MAX_CONSECUTIVE_MISSING", "1")),
+        ),
         monitor_enabled=_boolean(values, "MONITOR_ENABLED", True),
         quant_enabled=_boolean(values, "QUANT_ENABLED", True),
     )

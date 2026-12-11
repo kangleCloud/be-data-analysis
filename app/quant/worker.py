@@ -21,7 +21,7 @@ from app.quant.pool import Instrument
 from app.quant.requests import OVERNIGHT_DAILY, parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, _evidence_batches, supports_replay
 from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
-from app.quant.tail_research import TailResearch
+from app.quant.tail_research import TailResearch, minute_policy_for_store
 from app.quant.tail_signals import STRATEGY_VERSION
 from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, quant_job_id, source_attempt_check
 
@@ -389,9 +389,12 @@ class QuantWorker:
     def _recompute_tail(self, job: dict, old_id: str) -> tuple[str, dict, dict]:
         """对原批次证据应用当前规则，另行归档实际发布时间。"""
         _, original, short = self._prior_tail(job, old_id)
-        frozen = {**original, "strategyVersion": STRATEGY_VERSION}
+        frozen = job.get("run_input")
+        if frozen is None:
+            frozen = {**original, "strategyVersion": STRATEGY_VERSION,
+                      "minutePolicy": minute_policy_for_store(self.store).frozen()}
+            self.store.freeze_run_input(job, frozen)
         quality, result, rows = TailResearch(self.store, None).compute(frozen, short)
-        self.store.freeze_run_input(job, frozen)
         result["recomputedFromJobId"] = old_id
         return quality, result, rows
 
