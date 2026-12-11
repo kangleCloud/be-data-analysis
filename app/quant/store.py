@@ -1017,6 +1017,33 @@ class MySQLStore:
 
         return self._write_with_deadlock_retry(write, job=job, symbol=symbol)
 
+    def save_verified_full_day_halt(self, job: dict, symbol: str, day: str, status: dict,
+                                    source: str, function: str, observed: datetime) -> int | None:
+        """在行情写入锁下确认缺日线，再追加经核验的全天停牌。"""
+        def write(cursor):
+            for series in ("DAILY", "STATUS"):
+                cursor.execute("""INSERT INTO quant_data_series (series,asset_type,symbol)
+                    VALUES (%s,'STOCK',%s) ON DUPLICATE KEY UPDATE series=series""", (series, symbol))
+            if cursor.execute("""SELECT 1 FROM quant_data_revision WHERE series='DAILY'
+                AND asset_type='STOCK' AND symbol=%s AND trade_date=%s LIMIT 1""", (symbol, day)):
+                return None
+            cursor.execute("""SELECT item.id,payload.body FROM quant_data_revision AS item
+                JOIN quant_data_payload AS payload ON payload.content_hash=item.content_hash
+                WHERE item.series='STATUS' AND item.asset_type='STOCK' AND item.symbol=%s AND item.trade_date=%s
+                    AND item.available_time<=UTC_TIMESTAMP(6)
+                ORDER BY item.available_time DESC,item.id DESC LIMIT 1""", (symbol, day))
+            previous = cursor.fetchone()
+            if previous:
+                body = json.loads(previous["body"])
+                if any(key in body and body[key] != value for key, value in status.items()):
+                    return None
+                if body.get("fullDaySuspended") is True:
+                    return previous["id"]
+            ids = self._save_series(cursor, "STATUS", "STOCK", symbol, {day: status}, source, function, observed)
+            return ids[0]
+
+        return self._write_with_deadlock_retry(write, job=job, symbol=symbol, stage="historical_halt")
+
     def save_instrument(self, job: dict, asset: str, symbol: str, captured: datetime, *,
                         daily: tuple[dict[str, Any], str],
                         coverage: dict, factors: dict[str, tuple[dict[str, Any], str]] | None = None,
@@ -1459,16 +1486,11 @@ class MySQLStore:
                 found.add(row["id"])
         return PinnedSeries(indexed), found
 
-    def missing_coverage(self, pairs: list[tuple[str, str]], calendar_days: list[str], *,
-                         listing_dates: dict[tuple[str, str], str] | None = None,
-                         amount_days: list[str] | None = None) -> dict[tuple[str, str], list[str]]:
-        """批量追踪未覆盖的原始日线；有证据的停牌与未上市日无需回补。"""
-        return {key: needed for key, (_, needed, _) in self.collection_days(
-            pairs, calendar_days, listing_dates=listing_dates, amount_days=amount_days).items()}
-
     def collection_days(self, pairs: list[tuple[str, str]], calendar_days: list[str], *,
                         listing_dates: dict[tuple[str, str], str] | None = None,
-                        amount_days: list[str] | None = None, recheck: bool = False
+                        amount_days: list[str] | None = None, recheck: bool = False,
+                        price_gaps: dict[tuple[str, str], list[str]] | None = None,
+                        halt_refs: dict[tuple[str, str], list[int]] | None = None,
                         ) -> dict[tuple[str, str], tuple[list[str], list[str], dict[str, str]]]:
         """分片读取并合并已核验应采日期和仍需请求的日期。"""
         if not calendar_days or not pairs:
@@ -1482,21 +1504,29 @@ class MySQLStore:
             cutoff = self._database_now(cursor)
             for asset, symbols in symbols_by_type.items():
                 for batch in batched(symbols, READ_SYMBOLS):
-                    present, exempt = self._collection_evidence(
+                    present, exempt, amount_missing, archived_halts = self._collection_evidence(
                         cursor, asset, batch, calendar_days, amount_days, recheck, cutoff)
                     for symbol in batch:
                         started = listings.get((asset, symbol), calendar_days[0])
                         excluded = {day: "NOT_LISTED" for day in calendar_days if day < started}
                         excluded.update(exempt.get(symbol, {}))
                         expected = [day for day in calendar_days if day not in excluded]
-                        plans[(asset, symbol)] = expected, [day for day in expected if (symbol, day) not in present], excluded
+                        absent = [day for day in expected if (symbol, day) not in present]
+                        if price_gaps is not None:
+                            price_gaps[(asset, symbol)] = absent
+                        if halt_refs is not None:
+                            halt_refs[(asset, symbol)] = [archived_halts[(symbol, day)] for day in calendar_days
+                                                          if (symbol, day) in archived_halts]
+                        needed = ([day for day in expected if (symbol, day) not in present or (symbol, day) in amount_missing]
+                                  if amount_missing else absent)
+                        plans[(asset, symbol)] = expected, needed, excluded
         return plans
 
     @staticmethod
     def _collection_evidence(cursor: Any, asset: str, symbols: tuple[str, ...], calendar_days: list[str],
                              amount_days: list[str] | None, recheck: bool, cutoff: datetime):
         slots = ",".join(["%s"] * len(symbols))
-        present, exempt = set(), {}
+        present, exempt, amount_missing, archived_halts = set(), {}, set(), {}
         for first, last in date_windows(calendar_days[0], calendar_days[-1]):
             args = (asset, *symbols, first, last, cutoff)
             if not recheck:
@@ -1504,10 +1534,10 @@ class MySQLStore:
                     WHERE series='DAILY' AND asset_type=%s AND symbol IN ({slots})
                     AND trade_date BETWEEN %s AND %s AND available_time<=%s""", args)
                 present.update((row["symbol"], row["trade_date"].isoformat()) for row in cursor.fetchall())
-            cursor.execute(f"""SELECT observation.symbol,observation.trade_date,
+            cursor.execute(f"""SELECT observation.id,observation.symbol,observation.trade_date,
                 CASE WHEN JSON_EXTRACT(payload.body,'$.fullDaySuspended')=CAST('true' AS JSON)
                     THEN 'SUSPENDED' ELSE 'NOT_LISTED' END AS reason FROM (
-                SELECT symbol,trade_date,content_hash,ROW_NUMBER() OVER (PARTITION BY symbol,trade_date
+                SELECT id,symbol,trade_date,content_hash,ROW_NUMBER() OVER (PARTITION BY symbol,trade_date
                     ORDER BY available_time DESC,id DESC) AS version_rank
                 FROM quant_data_revision WHERE series='STATUS' AND asset_type=%s AND symbol IN ({slots})
                     AND trade_date BETWEEN %s AND %s AND available_time<=%s
@@ -1516,7 +1546,10 @@ class MySQLStore:
                 (JSON_EXTRACT(payload.body,'$.listed')=CAST('false' AS JSON)
                  OR JSON_EXTRACT(payload.body,'$.fullDaySuspended')=CAST('true' AS JSON))""", args)
             for row in cursor.fetchall():
-                exempt.setdefault(row["symbol"], {})[row["trade_date"].isoformat()] = row["reason"]
+                day = row["trade_date"].isoformat()
+                exempt.setdefault(row["symbol"], {})[day] = row["reason"]
+                if row["reason"] == "SUSPENDED":
+                    archived_halts[(row["symbol"], day)] = row["id"]
         if not recheck and amount_days and asset == "STOCK":
             for first, last in date_windows(amount_days[0], amount_days[-1]):
                 cursor.execute(f"""SELECT observation.symbol,observation.trade_date FROM (
@@ -1527,8 +1560,8 @@ class MySQLStore:
                     ) AS observation JOIN quant_data_payload AS payload ON payload.content_hash=observation.content_hash
                     WHERE observation.version_rank=1 AND COALESCE(JSON_TYPE(JSON_EXTRACT(payload.body,'$.amount')), 'NULL')='NULL'""",
                     (asset, *symbols, first, last, cutoff))
-                present.difference_update((row["symbol"], row["trade_date"].isoformat()) for row in cursor.fetchall())
-        return present, exempt
+                amount_missing.update((row["symbol"], row["trade_date"].isoformat()) for row in cursor.fetchall())
+        return present, exempt, amount_missing, archived_halts
 
     def missing_adjustments(self, symbols: list[str], start: str, end: str) -> dict[str, tuple[str, ...]]:
         """列出实际首根日线仍缺有效锚点的股票复权序列。"""
@@ -1563,29 +1596,6 @@ class MySQLStore:
                 missing.update((symbol, tuple(basis for basis in ("qfq", "hfq") if (symbol, basis) not in present))
                                for symbol in batch)
         return missing
-
-    def archived_status_counts(self, kind: str, group: str, symbols: list[str], days: list[str]) -> dict[str, int]:
-        """统计窗口内有资格证据的交易日，行情回补不能代替这份证据。"""
-        placeholders = ",".join(["%s"] * len(symbols))
-        selected = set(days)
-        counts = dict.fromkeys(symbols, 0)
-        with self.cursor() as cursor:
-            cursor.execute(f"""SELECT symbol,trade_date FROM quant_data_revision
-                WHERE series='STATUS' AND asset_type=%s AND symbol IN ({placeholders})
-                  AND trade_date BETWEEN %s AND %s AND available_time<=UTC_TIMESTAMP(6)
-                UNION DISTINCT
-                SELECT proof.symbol,revision.trade_date FROM quant_data_revision AS revision
-                JOIN quant_data_payload AS payload ON payload.content_hash=revision.content_hash
-                JOIN JSON_TABLE(payload.body,'$.statuses[*]' COLUMNS (
-                    kind VARCHAR(8) PATH '$[0]', symbol VARCHAR(12) PATH '$[1]'
-                )) AS proof ON proof.kind=revision.asset_type AND proof.symbol IN ({placeholders})
-                WHERE revision.series='UNIVERSE' AND revision.asset_type=%s AND revision.symbol=%s
-                  AND revision.trade_date BETWEEN %s AND %s AND revision.available_time<=UTC_TIMESTAMP(6)""",
-                (kind, *symbols, days[0], days[-1], *symbols, kind, universe_key(group), days[0], days[-1]))
-            for row in cursor.fetchall():
-                if row["trade_date"].isoformat() in selected:
-                    counts[row["symbol"]] += 1
-        return counts
 
     def prune(self, boundary: date) -> PruneBatch:
         """每次只处理一个阶段，从已扫描的位置继续留存清理。"""

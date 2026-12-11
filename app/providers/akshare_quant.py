@@ -10,7 +10,6 @@ from app.calendar.service import AkShareCalendarSource, CALENDAR_FUNCTION
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.runtime.source_execution import SourceCall, SourceExecutor
 
-SINA = "akshare:sina"
 HISTORY_DOMAINS = ("finance.sina.com.cn",)
 QUOTE_DOMAINS = ("vip.stock.finance.sina.com.cn",)
 COOLDOWN_KEYS = ("stock:quant:v2:sina:cooldown",)

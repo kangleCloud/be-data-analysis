@@ -292,7 +292,7 @@ try:
 except PackageNotFoundError:
     ak_version = "NOT_INSTALLED"
 files = {}
-for name in ("runtime/source_execution.py", "market/collector.py", "providers/akshare_market.py",
+for name in ("runtime/source_execution.py", "runtime/cooldown.py", "market/collector.py", "providers/akshare_market.py",
              "providers/http.py", "etf_monitor/collector.py", "runtime/scheduler.py"):
     path = root / name if root else None
     if not path or not path.is_file():
@@ -305,7 +305,7 @@ for name in ("runtime/source_execution.py", "market/collector.py", "providers/ak
                    "oldCoolingName": "SourceCooldownError" in code,
                    "quietProgress": "quiet_progress()" in code,
                    "disableTqdm": 'kwargs["disable"] = True' in code,
-                   "sharedCooldownClassifier": "market_cooldown" in code}
+                   "sharedCooldownClassifier": "def risk_rejection(" in code}
     if name == "runtime/source_execution.py":
         for setting in ("GLOBAL_LIMIT", "SOURCE_LIMIT", "LEASE_SECONDS", "RENEW_SECONDS"):
             match = re.search(r"^"+setting+r"\s*=\s*(\d+)\s*$", code, re.M)
@@ -393,8 +393,6 @@ Provider日志包含`phase=source/validate`、`combination`、`group`、`functio
 雪球HTTP function=stock_individual_spot_xq symbol=SH600001 sourcePid=12345 phase=QUOTE status=403 contentType=application/json network=0.023 diagnostic={'exception_type': 'HTTPError', 'root_type': 'HTTPError', 'http_status': 403, 'category': 'HTTP_REJECTED'}
 源回收 stage=失败 exitcode=-15 signal=15 function=stock_individual_spot_xq symbol=SH600001 sourcePid=12345
 ```
-
-`app/demo.py`直接脚本入口在第三方导入前把app搜索目录调整为仓库根目录，避免业务包app/calendar遮蔽标准库calendar。后续建议使用`.venv/bin/python -m app.demo`；`.venv/bin/python app/demo.py`也保留支持。启动验证截取安全路径处理后，在全新子进程导入真实AKShare/pandas，确认calendar.day_abbr来自标准库；未执行演示中实际报价调用，不检查或输出演示Token。
 
 ## AKShare 1.20.25 升级验证（2026-11-04，历史记录）
 

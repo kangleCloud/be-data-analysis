@@ -52,8 +52,6 @@ class SnapshotStore(Protocol):
 
     def cooldown_active(self, source: str) -> bool: ...
 
-    def cooldown_remaining(self, source: str) -> int: ...
-
 
 def reusable_module(key, module):
     from app.market.collector import _reusable_prior
@@ -148,9 +146,6 @@ class RedisSnapshotStore:
 
     def cooldown_active(self, source: str) -> bool:
         return remaining(self._client, (f"{COOLDOWN_KEY_PREFIX}{source}",), "sina" if source in {"sina-index", "module:coreIndices"} else "ths", "auto") is not None
-
-    def cooldown_remaining(self, source: str) -> int:
-        return remaining(self._client, (f"{COOLDOWN_KEY_PREFIX}{source}",), "sina" if source in {"sina-index", "module:coreIndices"} else "ths", "auto") or 0
 
     def load(self) -> dict[str, Any] | None:
         raw = self._client.get(SNAPSHOT_KEY)

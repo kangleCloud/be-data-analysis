@@ -6,7 +6,7 @@ from typing import Any
 
 from app.quant.fundamental_data import PUBLIC_NOTICE, THS_FUNCTION, next_trading_dates, notice_risks, notice_visibility, recent_periods
 from app.quant.history import SHANGHAI
-from app.quant.store import MySQLStore, canonical, local_iso, three_year_boundary, universe_key, utc, write_batches
+from app.quant.store import MySQLStore, canonical, three_year_boundary, universe_key, utc, write_batches
 
 
 REPORT_SERIES = "FUND_REPORT"

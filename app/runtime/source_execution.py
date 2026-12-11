@@ -21,7 +21,7 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 
 from app.runtime.gates import collection_entry, check_entry, entry_guard
-from app.runtime.cooldown import protected_keys, record, risk_rejection
+from app.runtime.cooldown import protected_keys, record
 from app.runtime.resources import SourceResourceError
 from app.providers.ths_paging import IndividualPaging
 from app.providers.http import bounded_timeout, error_metadata, quiet_progress
@@ -280,12 +280,6 @@ class SourceControl:
     def cool(self, call: SourceCall, metadata: dict[str, Any]) -> None:
         keys = call.cooldown_keys if call.cooldown_policy in {"market", "etf"} else ()
         record(self.client, keys, call.group, call.mode, metadata)
-
-
-def market_cooldown(metadata: dict[str, Any]) -> tuple[bool, int]:
-    """只有明确风控拒绝才暂停共享源；普通失败仅暂停当前市场模块。"""
-    shared = risk_rejection(metadata)
-    return shared, 7200 if shared else 300
 
 
 def _client(url: str) -> redis.Redis:

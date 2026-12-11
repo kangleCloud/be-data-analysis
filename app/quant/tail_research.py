@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 import logging
 import re
-from statistics import fmean, median
+from statistics import fmean
 from typing import Callable
 
 from app.providers.akshare_quant import SW_SOURCE
