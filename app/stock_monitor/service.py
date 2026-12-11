@@ -32,7 +32,6 @@ SAMPLE_LOCK_KEY = "stock:monitor:v1:sample:lock"
 LAST_REQUEST_PREFIX = "stock:monitor:v1:sample:lastRequest:"
 XQ_COOLDOWN_KEY = "stock:monitor:v1:xq:cooldown"
 LOCK_SECONDS = 240
-COOLDOWN_SECONDS = 2 * 60 * 60
 PER_SYMBOL_INTERVAL_SECONDS = 120
 CLOSE_RETRY_MINUTES = frozenset({2, 4, 6, 8, 10})
 SYMBOL_RE = re.compile(r"^(SH|SZ|BJ)[0-9]{6}$")

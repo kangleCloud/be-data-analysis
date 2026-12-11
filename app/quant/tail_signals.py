@@ -134,16 +134,9 @@ def _bucket_matches(minutes: list[dict], block: dict) -> bool:
             and abs(amount - fsum(row.get("amount") or 0 for row in minutes)) <= SINA_BUCKET_AMOUNT_PRECISION)
 
 
-def intraday_minute_proof(rows: list[dict], five: list[dict], fifteen: list[dict] | None = None) -> str:
-    """核验盘中缺点桶量额。五分钟缺桶才用十五分钟补充。"""
-    gaps = minute_gaps(rows)
-    if gaps.critical or not gaps.early:
-        return "UNVERIFIED"
-    return _minute_bucket_proof(rows, gaps.early, five, fifteen)
-
-
 def _minute_bucket_proof(rows: list[dict], missing: tuple[time, ...], five: list[dict],
                          fifteen: list[dict] | None, *, anchor_price: float | None = None) -> str:
+    """对账缺点所在区间，五分钟缺桶时再使用十五分钟。"""
     if not five:
         return "UNVERIFIED"
     trade_day = datetime.fromisoformat(rows[0]["time"]).date()
@@ -527,20 +520,6 @@ def _assess_tail_gaps(assessment: MinuteAssessment, rows: list[dict], gaps: Minu
                 assessment.continuous_end_at = active[-1]["time"]
         else:
             _record_proof_failure(assessment, result, MINUTE_CONTINUOUS_UNPROVEN, supplements)
-
-
-def minute_ready(rows: list[dict], daily: dict | None, *, version: str = STRATEGY_VERSION,
-                 supplements: dict[int, list[dict]] | None = None,
-                 policy: MinutePolicy = DEFAULT_MINUTE_POLICY) -> bool:
-    """只有可完成收盘对账的分钟归档可以跳过源补采。"""
-    return assess_minutes(rows, daily, version=version, supplements=supplements, policy=policy).evidence is not None
-
-
-def minute_issue(rows: list[dict], daily: dict | None, *, version: str = STRATEGY_VERSION,
-                 supplements: dict[int, list[dict]] | None = None,
-                 policy: MinutePolicy = DEFAULT_MINUTE_POLICY) -> str | None:
-    """给出原始分钟证据首先未通过的校验。"""
-    return assess_minutes(rows, daily, version=version, supplements=supplements, policy=policy).reason
 
 
 def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInput) -> tuple[str | None, float | None]:

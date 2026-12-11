@@ -24,7 +24,6 @@ class AkShareMarketProvider:
         self.mode = mode
         self.executor = executor if executor is not None else (None if api is not None else SourceExecutor.configured(timeout_seconds, lane="quotes", mode=mode))
         self._akshare = api
-        self._timeout_seconds = timeout_seconds
 
     def _call(self, function: str, *, budget: float, group: str,
               module: str, **parameters: Any) -> Any:

@@ -74,7 +74,6 @@ class ExchangeStockProvider:
         self.mode = mode
         self.executor = executor if executor is not None else (None if source is not None else SourceExecutor.configured(
             timeout_seconds, lane="market-reference", mode=mode, business="market"))
-        self._timeout_seconds = timeout_seconds
 
     def _frame(self, function: str, group: str, parameters: dict, *, combination: str) -> Any:
         started = time.monotonic()
