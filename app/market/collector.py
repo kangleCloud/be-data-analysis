@@ -1,7 +1,6 @@
 """市场快照采集编排、交易时段约束和模块独立降级。"""
 
 import logging
-import math
 import time as clock
 from datetime import datetime, time, timedelta
 from typing import Any
@@ -16,78 +15,13 @@ from app.providers.akshare_market import MarketSource
 from app.providers.http import error_metadata
 from app.runtime.source_execution import SourceControlError, SourceCoolingError, SourceNotStartedError, SourceThrottledError, completed, source_batch
 from app.runtime.gates import collection_entry
-from app.market.snapshot import SnapshotStore, undated_module
+from app.market.repository import SnapshotStore
+from app.market.snapshot import reusable_module, undated_module
 from app.calendar.service import CalendarService
 
 LOGGER = logging.getLogger(__name__)
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 MODULE_KEYS = ("industrySectors", "conceptSectors", "marketFundFlow", "coreIndices")
-SECTOR_FIELDS = {
-    "code", "name", "type", "indexValue", "changePct", "inflow", "outflow",
-    "netAmount", "netFlowRate", "companyCount", "leader", "leaderChangePct",
-    "leaderPrice",
-}
-SECTOR_NUMBERS = {
-    "indexValue", "changePct", "inflow", "outflow", "netAmount", "netFlowRate",
-    "leaderChangePct", "leaderPrice",
-}
-MARKET_COUNT_FIELDS = ("riseCount", "fallCount", "flatCount", "stockCount")
-MARKET_LATEST_FIELDS = {"collectedAt", "inflow", "outflow", *MARKET_COUNT_FIELDS}
-
-
-def _finite(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def _reusable_prior(key: str, prior: Any) -> bool:
-    """旧快照须符合新契约，避免把 Top5 或东财数据误当成可用历史。"""
-    if not isinstance(prior, dict) or prior.get("status") not in {"FRESH", "STALE"}:
-        return False
-    if (prior.get("tradeDateBasis") != "CALENDAR" or not isinstance(prior.get("lastSuccessAt"), str)
-            or prior.get("tradeDate") is not None and not isinstance(prior.get("tradeDate"), str)):
-        return False
-    data = prior.get("data")
-    if not isinstance(data, dict):
-        return False
-    if key == "marketFundFlow":
-        latest = data.get("latest")
-        return (
-            set(data) == {"source", "latest"} and data["source"] == "THS_INDIVIDUAL_AGGREGATE"
-            and isinstance(latest, dict) and set(latest) == MARKET_LATEST_FIELDS
-            and isinstance(latest["collectedAt"], str)
-            and _finite(latest["inflow"]) and _finite(latest["outflow"])
-            and all(type(latest[field]) is int and latest[field] >= 0 for field in MARKET_COUNT_FIELDS)
-            and latest["riseCount"] + latest["fallCount"] + latest["flatCount"] == latest["stockCount"]
-        )
-    if key == "coreIndices":
-        items = data.get("items")
-        return (
-            data.get("source") == "SINA_INDEX"
-            and isinstance(items, list) and len(items) == 5
-            and all(isinstance(item, dict) and isinstance(item.get("code"), str)
-                    and _finite(item.get("price")) and isinstance(item.get("series"), list)
-                    for item in items)
-        )
-    sector_type = "industry" if key == "industrySectors" else "concept"
-    items = data.get("items")
-    return (
-        data.get("source") == "THS" and data.get("period") == "INTRADAY"
-        and isinstance(items, list) and bool(items)
-        and all(
-            isinstance(item, dict) and set(item) == SECTOR_FIELDS
-            and isinstance(item["name"], str) and bool(item["name"].strip())
-            and item["type"] == sector_type
-            and (item["code"] is None or isinstance(item["code"], str))
-            and (item["leader"] is None or isinstance(item["leader"], str))
-            and (item["companyCount"] is None or (
-                isinstance(item["companyCount"], int)
-                and not isinstance(item["companyCount"], bool)
-                and item["companyCount"] >= 0
-            ))
-            and all(item[field] is None or _finite(item[field]) for field in SECTOR_NUMBERS)
-            for item in items
-        )
-    )
 
 
 def _in_collection_window(at: datetime) -> bool:
@@ -108,7 +42,7 @@ def _error_module(timestamp: str, message: str) -> dict[str, Any]:
 
 
 def _fallback(key: str, prior: Any, timestamp: str, message: str) -> dict[str, Any]:
-    if _reusable_prior(key, prior):
+    if reusable_module(key, prior):
         return {**prior, "status": "STALE", "lastAttemptAt": timestamp, "message": message}
     return _error_module(timestamp, message)
 
@@ -169,7 +103,7 @@ class MarketCollector:
             if self.mode == "auto" and not trading_status:
                 return "skipped"
             day = local.date().isoformat() if trading_status is True and _in_collection_window(local) else None
-            modules = {key: old_modules.get(key) if _reusable_prior(key, old_modules.get(key))
+            modules = {key: old_modules.get(key) if reusable_module(key, old_modules.get(key))
                        else _error_module(timestamp, "暂无可用数据") for key in self.module_keys}
             failures = 0
             throttled = 0

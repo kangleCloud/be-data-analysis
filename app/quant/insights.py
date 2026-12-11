@@ -8,8 +8,8 @@ from typing import Any
 import requests
 
 from app.quant import factors as ranking
-from app.quant.fundamental_store import FundamentalStore
-from app.quant.store import canonical, three_year_boundary
+from app.quant.repository.fundamentals import FundamentalStore
+from app.quant.evidence import canonical, three_year_boundary
 from app.quant.strategy import STRATEGY_CODES, ResearchStrategy
 from app.quant.trade_plan import market_at_signal, plan_status, price_plan
 

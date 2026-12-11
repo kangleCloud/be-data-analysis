@@ -6,7 +6,7 @@ from math import isfinite
 from typing import Any
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
-from app.quant.store import universe_key
+from app.quant.evidence import universe_key
 
 
 @dataclass(frozen=True)

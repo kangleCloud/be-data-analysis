@@ -14,7 +14,8 @@ from app.quant.history import (
 )
 from app.quant.nightly_retry import FAILURE_MESSAGES, can_retry, reference_retry_at, source_issue
 from app.quant.research import _evidence_batches, _qualification, _restore_snapshot
-from app.quant.store import MySQLStore, PinnedSeries, Revision, digest, universe_key
+from app.quant.evidence import PinnedSeries, Revision, digest, universe_key
+from app.quant.repository.mysql_store import MySQLStore
 from app.quant.tail_signals import (
     AGGREGATE_STRATEGY_VERSIONS, COUNTED_MINUTE_REASONS, DEFAULT_MINUTE_POLICY, LEGACY_STRATEGY_VERSION,
     STRATEGY_VERSION, SUPPORTED_STRATEGY_VERSIONS, IndustryInput, MinuteAssessment, MinutePolicy, StockInput,

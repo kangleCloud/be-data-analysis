@@ -6,8 +6,8 @@ import re
 from typing import Any
 from uuid import UUID
 
+from app.quant.evidence import three_year_boundary
 from app.quant.history import SHANGHAI, date_text, validate_symbol
-from app.quant.store import three_year_boundary
 from app.quant.strategy import STRATEGY_CODES as STRATEGIES, ResearchStrategy
 
 KINDS = ("COLLECT", "RESEARCH", "TAIL_RESEARCH", "BACKTEST", "AI_ANALYSIS")
@@ -19,6 +19,10 @@ OVERNIGHT_DAILY = "overnightDaily"
 OVERNIGHT_COSTS = ("buyCommission", "sellCommission", "sellTax", "slippagePerShare", "minCommission")
 PERIODS = (1, 5, 15, 30, 60)
 AUDIT_STATUSES = ("COVERED", "EXEMPT", "GAP", "UNVERIFIED", "RISK")
+
+
+class ConflictError(ValueError):
+    """任务申请与已有记录或归档状态冲突。"""
 
 
 def uuid_text(value: Any) -> str:

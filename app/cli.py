@@ -56,7 +56,7 @@ def main() -> int:
 
         from app.quant.history import SHANGHAI
         from app.quant.pool import import_evidence
-        from app.quant.store import MySQLStore
+        from app.quant.repository.mysql_store import MySQLStore
 
         if not settings.quant_mysql_host:
             LOGGER.error("量化 MySQL 未配置")
@@ -123,7 +123,7 @@ def _backfill_quant_security_names(settings, args: argparse.Namespace) -> int:
 
     from app.quant.requests import uuid_text
     from app.quant.security_names import parse_name_import
-    from app.quant.store import MySQLStore, utc
+    from app.quant.repository.mysql_store import MySQLStore, utc
 
     if not settings.quant_mysql_host:
         LOGGER.error("量化 MySQL 未配置")

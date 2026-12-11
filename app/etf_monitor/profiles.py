@@ -8,6 +8,7 @@ from contextlib import closing
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from app.runtime.redis_locks import release_owned_lock
 from app.runtime.resources import SourceResourceError
 from app.etf_monitor.normalize import ths_profile
 from app.runtime.source_execution import completed, source_batch, SourceNotStartedError
@@ -19,12 +20,6 @@ INTERVAL_PREFIX = "stock:etf-monitor:v1:profiles:python:min-interval:"
 BATCH_SECONDS = 180
 LOCK_SECONDS = 210
 INTERVAL_SECONDS = 1800
-RELEASE_SCRIPT = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  return redis.call('del', KEYS[1])
-end
-return 0
-"""
 
 
 class ProfileBatchError(RuntimeError):
@@ -57,13 +52,13 @@ def collect_profiles(source: Any, client: Any,
             remaining = deadline-time.monotonic()
             if remaining <= 2:
                 if mode == "auto":
-                    client.eval(RELEASE_SCRIPT, 1, interval_key, token)
+                    release_owned_lock(client, interval_key, token)
                 return None
             try:
                 return source.profile(symbol[2:], budget_seconds=remaining)
             except SourceNotStartedError:
                 if mode == "auto":
-                    client.eval(RELEASE_SCRIPT, 1, interval_key, token)
+                    release_owned_lock(client, interval_key, token)
                 raise
         actions = [(symbol, "ths", lambda code=symbol: fetch(code)) for symbol in symbols]
         with source_batch(source, (LOCK_KEY, token) if mode == "auto" else None, deadline), closing(
@@ -104,4 +99,4 @@ def collect_profiles(source: Any, client: Any,
         }
     finally:
         if mode == "auto":
-            client.eval(RELEASE_SCRIPT, 1, LOCK_KEY, token)
+            release_owned_lock(client, LOCK_KEY, token)

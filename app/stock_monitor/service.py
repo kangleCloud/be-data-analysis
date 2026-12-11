@@ -1,243 +1,25 @@
-"""个股监控 V1 的纯转换、Redis 存储与盘中采样。"""
+"""个股监控的盘中采样及收盘补采。"""
 
-import json
 import logging
-import math
-import re
 import time
 from datetime import date, datetime, timedelta, time as day_time
 from typing import Any, Protocol
 from contextlib import closing
-from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.runtime.resources import SourceResourceError
-from app.runtime.cooldown import remaining, record
 from app.providers.xueqiu import XueqiuSourceError
 from app.providers.http import error_metadata
 from app.runtime.source_execution import SourceControlError, SourceCoolingError, SourceNotStartedError, SourceThrottledError, completed, source_batch
 import redis
-from app.stock_monitor.events import monitor_event_lock
+
+from app.stock_monitor.normalize import QuoteValidationError, normalize_quote, parse_quote_number, parse_source_time
+from app.stock_monitor.repository import LAST_REQUEST_PREFIX, SAMPLE_LOCK_KEY, XQ_COOLDOWN_KEY, MonitorStore
 
 
 LOGGER = logging.getLogger(__name__)
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-ENABLED_KEY = "stock:monitor:v1:enabled"
-QUOTE_PREFIX = "stock:monitor:v1:quote:"
-SERIES_PREFIX = "stock:monitor:v1:series:"
-LAST_TRADE_DATE_KEY = "stock:monitor:v1:lastTradeDate"
-MONITOR_STATE_KEY = "stock:monitor:v1:state-id"
-MONITOR_UPDATES_CHANNEL = "stock:monitor:v1:updates"
-SAMPLE_LOCK_KEY = "stock:monitor:v1:sample:lock"
-LAST_REQUEST_PREFIX = "stock:monitor:v1:sample:lastRequest:"
-XQ_COOLDOWN_KEY = "stock:monitor:v1:xq:cooldown"
-LOCK_SECONDS = 240
-PER_SYMBOL_INTERVAL_SECONDS = 120
 CLOSE_RETRY_MINUTES = frozenset({2, 4, 6, 8, 10})
-SYMBOL_RE = re.compile(r"^(SH|SZ|BJ)[0-9]{6}$")
-RELEASE_SCRIPT = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  return redis.call('del', KEYS[1])
-end
-return 0
-"""
-
-
-class QuoteValidationError(ValueError):
-    """可安全记录原因码和字段名的报价校验异常。"""
-
-    def __init__(self, reason: str, field: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
-        self.field = field
-
-
-def valid_symbol(symbol: Any) -> bool:
-    return isinstance(symbol, str) and SYMBOL_RE.fullmatch(symbol) is not None
-
-
-def _number(raw: Any) -> float | None:
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) else None
-
-
-def _source_time(raw: Any) -> datetime | None:
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        if isinstance(raw, (int, float)):
-            value = datetime.fromtimestamp(raw / 1000, SHANGHAI)
-        else:
-            value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-            value = value.replace(tzinfo=SHANGHAI) if value.tzinfo is None else value.astimezone(SHANGHAI)
-        return value.replace(microsecond=0)
-    except (ValueError, TypeError, OverflowError, OSError):
-        return None
-
-
-def normalize_quote(symbol: str, raw: dict[str, Any], collected_at: datetime) -> dict[str, Any]:
-    if not valid_symbol(symbol) or not isinstance(raw, dict):
-        raise QuoteValidationError("invalid_quote_shape", "symbol_or_quote")
-    source_time = _source_time(raw.get("time") or raw.get("timestamp"))
-    if source_time is None:
-        raise QuoteValidationError("invalid_source_time", "time")
-    price = _number(raw.get("current"))
-    change = _number(raw.get("percent"))
-    amount = _number(raw.get("amount"))
-    if price is None and change is None and amount is None:
-        raise QuoteValidationError("missing_numeric_values", "current_percent_amount")
-    return {
-        "schemaVersion": 1,
-        "symbol": symbol,
-        "source": "XQ",
-        "sourceTime": source_time.isoformat(timespec="seconds"),
-        "collectedAt": collected_at.astimezone(SHANGHAI).isoformat(timespec="seconds"),
-        "tradeDate": source_time.date().isoformat(),
-        "price": price,
-        "changePercent": change,
-        "amount": amount,
-        "low": _number(raw.get("low")),
-        "high": _number(raw.get("high")),
-        "open": _number(raw.get("open")),
-        "limitUp": _number(raw.get("limit_up")),
-        "limitDown": _number(raw.get("limit_down")),
-        "averagePrice": _number(raw.get("avg_price")),
-        "volume": _number(raw.get("volume")),
-        "previousClose": _number(raw.get("previous_close")),
-        "marketCap": _number(raw.get("market_capital")),
-        "status": "FRESH",
-    }
-
-
-def profile_market_cap(raw: dict[str, Any] | None) -> float | None:
-    """读取雪球资料或报价中的总市值。"""
-    return _number(raw.get("market_capital")) if raw is not None else None
-
-
-def normalize_profile(symbol: str, raw: dict[str, Any], updated_at: datetime) -> dict[str, Any]:
-    if not valid_symbol(symbol) or not isinstance(raw, dict):
-        raise ValueError("雪球个股资料格式不正确")
-    industry = raw.get("industry") or raw.get("industry_name") or raw.get("所属行业")
-    industry = str(industry).strip() if industry is not None and not (
-        isinstance(industry, float) and math.isnan(industry)
-    ) else None
-    listing = raw.get("list_date") or raw.get("listing_date") or raw.get("上市日期")
-    listing_date: str | None = None
-    if isinstance(listing, str):
-        try:
-            text = listing.strip()[:10]
-            listing_date = date.fromisoformat(text).isoformat() if "-" in text else datetime.strptime(
-                text, "%Y%m%d"
-            ).date().isoformat()
-        except ValueError:
-            pass
-    elif isinstance(listing, (int, float)):
-        text = str(int(listing)) if math.isfinite(listing) else ""
-        try:
-            listing_date = datetime.strptime(text, "%Y%m%d").date().isoformat()
-        except ValueError:
-            parsed = _source_time(listing)
-            listing_date = parsed.date().isoformat() if parsed else None
-    return {
-        "symbol": symbol,
-        "industry": industry or None,
-        "listingDate": listing_date,
-        "marketCap": profile_market_cap(raw),
-        "updatedAt": updated_at.astimezone(SHANGHAI).isoformat(timespec="seconds"),
-    }
-
-
-class MonitorStore:
-    def __init__(self, client: Any) -> None:
-        self.client = client
-
-    def enabled(self) -> list[dict[str, str]]:
-        raw = self.client.get(ENABLED_KEY)
-        if raw is None:
-            return []
-        stocks = json.loads(raw)
-        if not isinstance(stocks, list) or len(stocks) > 10:
-            raise ValueError("已监控股票清单格式不正确")
-        seen: set[str] = set()
-        for stock in stocks:
-            if not isinstance(stock, dict) or not valid_symbol(stock.get("symbol")):
-                raise ValueError("已监控股票代码不正确")
-            symbol = stock["symbol"]
-            if symbol in seen or stock.get("code") != symbol[2:] or stock.get("market") != symbol[:2]:
-                raise ValueError("已监控股票清单重复或字段不一致")
-            seen.add(symbol)
-        return stocks
-
-    def acquire(self, lock_seconds: int = LOCK_SECONDS) -> str | None:
-        token = uuid4().hex
-        return token if self.client.set(SAMPLE_LOCK_KEY, token, nx=True, ex=lock_seconds) else None
-
-    def release(self, token: str) -> None:
-        self.client.eval(RELEASE_SCRIPT, 1, SAMPLE_LOCK_KEY, token)
-
-    def cooldown_active(self) -> bool:
-        return remaining(self.client, (XQ_COOLDOWN_KEY,), "xq", "manual") is not None
-
-    def start_cooldown(self) -> None:
-        record(self.client, (), "xq", "auto", {"category": "AUTH_REJECTED"})
-
-    def quote(self, symbol: str) -> dict[str, Any] | None:
-        raw = self.client.get(f"{QUOTE_PREFIX}{symbol}")
-        return json.loads(raw) if raw else None
-
-    def reserve_request(self, symbol: str) -> bool:
-        """Redis 原子 TTL 按实际请求时间限制同股源调用。"""
-        key = f"{LAST_REQUEST_PREFIX}{symbol}"
-        return bool(self.client.set(key, "1", nx=True, ex=PER_SYMBOL_INTERVAL_SECONDS))
-
-    def write_quote(self, quote: dict[str, Any], *, append_point: bool) -> None:
-        with monitor_event_lock(self.client):
-            self._write_quote_transaction(quote, append_point=append_point)
-
-    def _write_quote_transaction(self, quote: dict[str, Any], *, append_point: bool) -> None:
-        symbol, trade_date = quote["symbol"], quote["tradeDate"]
-        previous = self.quote(symbol)
-        if previous:
-            old_time, new_time = _source_time(previous.get("sourceTime")), _source_time(quote.get("sourceTime"))
-            if old_time and (new_time is None or new_time < old_time):
-                return
-            if old_time == new_time and previous.get("collectedAt", "") > quote.get("collectedAt", ""):
-                return
-        base_id = self.client.get(MONITOR_STATE_KEY)
-        state_id = uuid4().hex
-        pipe = self.client.pipeline(transaction=True)
-        pipe.set(f"{QUOTE_PREFIX}{symbol}", json.dumps(quote, ensure_ascii=False, allow_nan=False))
-        if append_point and quote["price"] is not None:
-            keys = list(self.client.scan_iter(match=f"{SERIES_PREFIX}*"))
-            dates = {trade_date}
-            for old_key in keys:
-                day = old_key.removeprefix(SERIES_PREFIX).split(":", 1)[0]
-                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-                    dates.add(day)
-            keep = set(sorted(dates)[-2:])
-            for old_key in keys:
-                day = old_key.removeprefix(SERIES_PREFIX).split(":", 1)[0]
-                if day not in keep:
-                    pipe.delete(old_key)
-            key = f"{SERIES_PREFIX}{trade_date}:{symbol}"
-            raw = self.client.get(key)
-            points = json.loads(raw) if raw else []
-            points = [point for point in points if point.get("time") != quote["sourceTime"]]
-            points.append({"time": quote["sourceTime"], "price": quote["price"]})
-            points.sort(key=lambda point: point["time"])
-            pipe.set(key, json.dumps(points, ensure_ascii=False, allow_nan=False))
-            pipe.set(LAST_TRADE_DATE_KEY, trade_date)
-        pipe.set(MONITOR_STATE_KEY, state_id)
-        pipe.publish(MONITOR_UPDATES_CHANNEL, json.dumps({
-            "baseStateId": base_id, "stateId": state_id,
-            "changedSymbols": [symbol],
-        }, ensure_ascii=False, separators=(",", ":")))
-        pipe.execute()
 
 
 class QuoteSource(Protocol):
@@ -321,7 +103,7 @@ class StockMonitorSampler:
                         quote = normalize_quote(symbol, raw, completed_at)
                         source_time = datetime.fromisoformat(quote["sourceTime"])
                         previous = self.store.quote(symbol)
-                        previous_time = _source_time(previous.get("sourceTime")) if previous else None
+                        previous_time = parse_source_time(previous.get("sourceTime")) if previous else None
                         if self.mode == "manual" and previous_time and previous_time >= source_time:
                             # 手动重试取得旧报价，不降低并发成功报价的时间或状态。
                             continue
@@ -394,10 +176,10 @@ class StockMonitorSampler:
         """延迟报价只更新最近有效报价状态，不写入当日曲线。"""
         LOGGER.info("报价未追加 symbol=%s reason=%s", symbol, reason)
         incoming_time = datetime.fromisoformat(incoming["sourceTime"])
-        previous_time = _source_time(previous.get("sourceTime")) if previous else None
+        previous_time = parse_source_time(previous.get("sourceTime")) if previous else None
         use_previous = (
             previous is not None and previous_time is not None
-            and _number(previous.get("price")) is not None
+            and parse_quote_number(previous.get("price")) is not None
             and previous_time >= incoming_time
         )
         selected = previous if use_previous else incoming
@@ -434,5 +216,5 @@ class StockMonitorSampler:
         previous = self.store.quote(symbol)
         if not previous or previous.get("tradeDate") != trade_date.isoformat():
             return False
-        source = _source_time(previous.get("sourceTime"))
+        source = parse_source_time(previous.get("sourceTime"))
         return source is not None and source.time() > day_time(15)

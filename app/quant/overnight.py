@@ -2,15 +2,15 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime, time
-from decimal import Decimal, ROUND_HALF_UP
 from itertools import batched
 import logging
 from math import isfinite
 from statistics import fmean
 
-from app.quant.history import PRICE_FIELDS, SHANGHAI, adjusted_rows
+from app.quant.history import round_price_to_cent, PRICE_FIELDS, SHANGHAI, adjusted_rows
 from app.quant.requests import OVERNIGHT_DAILY
-from app.quant.store import READ_SYMBOLS, MySQLStore, Revision, digest
+from app.quant.evidence import Revision, digest
+from app.quant.repository.mysql_store import READ_SYMBOLS, MySQLStore
 from app.runtime.source_execution import quant_job_id
 
 LOGGER = logging.getLogger(__name__)
@@ -33,10 +33,6 @@ class PriceLevels:
     def usable(self) -> bool:
         return (0 < self.stop < self.touch < self.entry < self.target
                 and round(self.target - self.entry, 2) >= round(self.entry - self.stop, 2))
-
-
-def _cents(value: float) -> float:
-    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _raw_bar(body: dict) -> bool:
@@ -63,8 +59,8 @@ def _levels(bars: list[Revision], qfq: list[Revision]) -> PriceLevels | None:
                     abs(row["low"] - previous["close"]))
                 for previous, row in zip(prices, prices[1:]))
     close = prices[-1]["close"]
-    return PriceLevels(_cents(close - .20 * atr), _cents(close - .15 * atr), _cents(close - .40 * atr),
-                       _cents(max(row["high"] for row in prices[-5:]) - .10 * atr))
+    return PriceLevels(round_price_to_cent(close - .20 * atr), round_price_to_cent(close - .15 * atr), round_price_to_cent(close - .40 * atr),
+                       round_price_to_cent(max(row["high"] for row in prices[-5:]) - .10 * atr))
 
 
 def _reclaims(prices: list[float], levels: PriceLevels) -> bool:
@@ -89,7 +85,7 @@ def _entry_confirmed(bar: dict, levels: PriceLevels) -> bool:
 
 def _sell(buy: dict, sell: dict, levels: PriceLevels) -> tuple[float | None, str]:
     opening, high, low, close = (sell[key] for key in ("open", "high", "low", "close"))
-    lower = _cents(buy["close"] * .90)
+    lower = round_price_to_cent(buy["close"] * .90)
     if high == low and opening <= lower:
         return None, "卖出日一字跌停，无法确认成交"
     if buy["close"] <= levels.stop or opening <= levels.stop or opening >= levels.target:

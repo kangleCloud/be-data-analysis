@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-import hashlib
 from itertools import batched
 import json
 import logging
@@ -14,15 +13,21 @@ from time import monotonic, sleep
 from typing import Any, TypeVar
 from uuid import uuid4
 
+from pymysql.cursors import Cursor
 from pymysql.err import MySQLError, OperationalError
+from sqlalchemy import column, create_engine, func, literal_column, or_, select, table, text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.pool import NullPool
 
-from app.quant.connections import BusinessConnections
+from app.quant.evidence import PinnedSeries, Revision, canonical, content_hash, digest, universe_key
 from app.quant.history import (
     PRICE_FIELDS, SHANGHAI, SINA_SOURCE, TENCENT_SOURCE, StockDay,
     adjusted_rows, amount_conflict, fallback_eligibility, merge_stock_day,
 )
 from app.quant.lease import LEASE_SECONDS, RETRY_DELAYS, LeaseLostError
 from app.quant.observability import DatabaseLog
+from app.quant.repository.connections import BusinessConnections
+from app.quant.requests import ConflictError
 from app.quant.security_names import (
     ARCHIVED, CURRENT, NAME_BATCH_SIZE, NAMED_SECTIONS, SecurityKey,
     security_key, security_name, snapshot_security_names,
@@ -43,6 +48,8 @@ JOB_RESEARCH_DATE = "COALESCE(parameters->>'$.asOf', result->>'$.asOf')"
 JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality,
                   create_time AS createdAt, update_time AS updatedAt, result, error,
                   CASE WHEN kind IN ('RESEARCH','TAIL_RESEARCH') THEN """ + JOB_RESEARCH_DATE + " END AS researchDate"
+JOB_TABLE = table("quant_analysis_job", column("job_id"), column("owner_id"), column("kind"),
+                  column("status"), column("create_time"))
 FUNDAMENTAL_JOB = "(kind='COLLECT' AND (parameters->>'$.dataType' <=> 'FUNDAMENTALS'))"
 MARKET_COLLECTION = "(kind='COLLECT' AND COALESCE(parameters->>'$.dataType','') IN ('DAILY','MINUTE','TRADES'))"
 SCHEDULED_TAIL_JOB = "(kind='TAIL_RESEARCH' AND (parameters->>'$.scheduled' <=> 'true'))"
@@ -84,27 +91,8 @@ class PruneBatch:
     deleted: int
 
 
-class ConflictError(ValueError):
-    """同一申请标识对应不同内容。"""
-
-
 class MarketDataDeadlockError(RuntimeError):
     """量化行情写入的死锁重试次数已用尽。"""
-
-
-def canonical(value: Any) -> str:
-    """稳定 JSON 表示用于证据、版本和申请去重。"""
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-
-
-def digest(value: Any) -> str:
-    """计算规范化值的 SHA256。"""
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
-
-
-def universe_key(group: str) -> str:
-    """以稳定的序列代码标识同类证券池。"""
-    return digest(group)[:12]
 
 
 def utc(value: datetime) -> datetime:
@@ -117,41 +105,17 @@ def local_iso(value: datetime) -> str:
     return value.replace(tzinfo=timezone.utc).astimezone(SHANGHAI).isoformat()
 
 
-def three_year_boundary(day: date) -> date:
-    """保留三个自然年，闰日跨到非闰年时使用二月末。"""
-    try:
-        return day.replace(year=day.year - 3)
-    except ValueError:
-        return day.replace(year=day.year - 3, day=28)
-
-
-@dataclass(frozen=True)
-class Revision:
-    """单一交易日的数据版本或复权变动和独立证据。"""
-
-    revision_id: int
-    trade_date: str
-    available_at: str
-    captured_at: str
-    source: str
-    source_function: str
-    content_hash: str
-    body: Any
-
-    def reference(self) -> dict:
-        return {"revisionId": self.revision_id, "tradeDate": self.trade_date,
-                "availableAt": self.available_at, "source": self.source, "hash": self.content_hash}
-
-    def stock_day(self) -> StockDay:
-        return StockDay(self.body, self.source, self.source_function, datetime.fromisoformat(self.captured_at))
-
-
 class MySQLStore:
     """研究服务的连接及事务边界。"""
 
-    def __init__(self, settings: Any, *, connect=None, reuse_business_connections: bool = False) -> None:
+    def __init__(self, settings: Any, *, connect=None, reuse_business_connections: bool = False,
+                 read_engine: Engine | None = None) -> None:
         self.settings = settings
         self.connect = connect
+        # 查询事务在退出时已提交或回滚，NullPool 随即关闭连接。
+        self._read_engine = read_engine if read_engine is not None else create_engine(
+            "mysql+pymysql://", creator=self._connect_for_core, poolclass=NullPool,
+            pool_reset_on_return=None, hide_parameters=True)
         self._business_connections = BusinessConnections(self._connect) if reuse_business_connections else None
         self._database_log = DatabaseLog() if reuse_business_connections else None
         self._retention_stage = 0
@@ -160,7 +124,8 @@ class MySQLStore:
 
     def for_background_worker(self) -> MySQLStore:
         """建立独立的量化执行和调度存储对象，共用数据库连接参数。"""
-        return MySQLStore(self.settings, connect=self.connect, reuse_business_connections=True)
+        return MySQLStore(self.settings, connect=self.connect, reuse_business_connections=True,
+                          read_engine=self._read_engine)
 
     def close(self) -> None:
         """关闭后台连接池。"""
@@ -176,6 +141,18 @@ class MySQLStore:
             password=self.settings.quant_mysql_password.get_secret_value(),
             database=self.settings.quant_mysql_database, charset="utf8mb4", cursorclass=pymysql.cursors.DictCursor,
             connect_timeout=2 if heartbeat else 5, read_timeout=2 if heartbeat else 15, write_timeout=2 if heartbeat else 15)
+
+    def _connect_for_core(self):
+        connection = self._connect()
+        # SQLAlchemy 用普通游标取值，再按列名生成映射。
+        connection.cursorclass = Cursor
+        return connection
+
+    @contextmanager
+    def read_transaction(self) -> Iterator[Connection]:
+        """在同一连接上执行一组独立查询。"""
+        with self._read_engine.begin() as connection:
+            yield connection
 
     @contextmanager
     def cursor(self, *, heartbeat: bool = False, reuse: bool = True,
@@ -211,7 +188,7 @@ class MySQLStore:
                 self._database_log.recovered(stage, trace)
 
     @staticmethod
-    def _job(row: dict | None) -> dict | None:
+    def _job(row: Mapping[str, Any] | None) -> dict | None:
         if row is None:
             return None
         result = {key: row[key] for key in JOB_FIELDS}
@@ -258,31 +235,29 @@ class MySQLStore:
     def list(self, owner: str, page: int, size: int, kind: str | None, status: str | None,
              source_job_id: str | None = None, research_date: str | None = None) -> dict:
         """按权限范围及筛选项分页读取任务。"""
-        where = "owner_id IN (%s,'SYSTEM')"
-        args = [owner]
+        job = JOB_TABLE.c
+        filters = [job.owner_id.in_((owner, "SYSTEM"))]
         if kind is not None:
-            where += " AND kind=%s"
-            args.append(kind)
+            filters.append(job.kind == kind)
         if source_job_id is not None:
-            where += " AND (parameters->>'$.sourceJobId'=%s OR result->>'$.sourceJobId'=%s)"
-            args.extend((source_job_id, source_job_id))
+            filters.append(or_(literal_column("parameters->>'$.sourceJobId'") == source_job_id,
+                               literal_column("result->>'$.sourceJobId'") == source_job_id))
         if research_date is not None:
-            where += f" AND kind IN ('RESEARCH','TAIL_RESEARCH') AND {JOB_RESEARCH_DATE}=%s"
-            args.append(research_date)
+            filters.extend((job.kind.in_(("RESEARCH", "TAIL_RESEARCH")),
+                            literal_column(JOB_RESEARCH_DATE) == research_date))
         if status in FUNDAMENTAL_JOB_STATUS:
-            where += " AND status IN (%s,%s)"
-            args.extend((status, FUNDAMENTAL_JOB_STATUS[status]))
+            filters.append(job.status.in_((status, FUNDAMENTAL_JOB_STATUS[status])))
         elif status is not None:
-            where += " AND status=%s"
-            args.append(status)
-        with self.cursor() as cursor:
-            cursor.execute(f"SELECT COUNT(*) AS total FROM quant_analysis_job WHERE {where}", args)
-            total = cursor.fetchone()["total"]
-            order = "researchDate DESC, create_time DESC, job_id DESC" if kind == "TAIL_RESEARCH" else "create_time DESC, job_id DESC"
-            cursor.execute(f"""SELECT {JOB_COLUMNS} FROM quant_analysis_job WHERE {where}
-                ORDER BY {order} LIMIT %s OFFSET %s""",
-                (*args, size, (page - 1) * size))
-            return {"list": [self._job(row) for row in cursor.fetchall()], "total": total}
+            filters.append(job.status == status)
+        order = (job.create_time.desc(), job.job_id.desc())
+        if kind == "TAIL_RESEARCH":
+            order = (literal_column("researchDate").desc(), *order)
+        count = select(func.count()).select_from(JOB_TABLE).where(*filters)
+        items = (select(text(JOB_COLUMNS)).select_from(JOB_TABLE).where(*filters)
+                 .order_by(*order).limit(size).offset((page - 1) * size))
+        with self.read_transaction() as connection:
+            total = connection.execute(count).scalar_one()
+            return {"list": [self._job(row) for row in connection.execute(items).mappings()], "total": total}
 
     def scheduled_research_parent(self, request_id: str, day: str, cutoff: datetime) -> dict | None:
         """只接受在截止前已提交结果的同日系统主板研究。"""
@@ -1180,14 +1155,14 @@ class MySQLStore:
                 visible = max(visible, old["available_time"])
                 revision_captured = max(captured_at, old["captured_time"])
             encoded = canonical(body)
-            content_hash = hashlib.sha256(encoded.encode()).hexdigest()
-            if (old and old["content_hash"] == content_hash and old["source"] == row_source
+            body_hash = content_hash(encoded)
+            if (old and old["content_hash"] == body_hash and old["source"] == row_source
                     and old["source_function"] == row_function
                     and (available is None or old["available_time"] == visible)):
                 revision_ids[day] = old["id"]
                 continue
-            payloads[content_hash] = encoded
-            revisions.append((series, kind, symbol, day, row_source, row_function, revision_captured, visible, content_hash))
+            payloads[body_hash] = encoded
+            revisions.append((series, kind, symbol, day, row_source, row_function, revision_captured, visible, body_hash))
             changed_days.append(day)
             if stock_daily is not None:
                 counts[row_source] = counts.get(row_source, 0) + 1
@@ -1664,33 +1639,3 @@ class MySQLStore:
             deleted = cursor.execute("""DELETE FROM quant_analysis_job
                 WHERE job_id=%s AND finished_time < %s""", (row["job_id"], cutoff))
             return 1, deleted
-
-
-class PinnedSeries:
-    """与在线读层使用相同的可见时点，但材料只来自归档版本。"""
-
-    def __init__(self, indexed: dict[tuple, list[Revision]]) -> None:
-        self.indexed = indexed
-
-    def factor_series_batch(self, kind: str, symbols: list[str], start: str, end: str,
-                            visible: datetime, *, status_history: bool = False) -> dict[tuple[str, str], list[Revision]]:
-        """提供与在线计算相同的输入形状和日期筛选。"""
-        return {(name, symbol): self.series(name, kind, symbol, first, end, visible, anchor=anchor)
-                for symbol in symbols for name, first, anchor in (
-                    ("DAILY", start, False), ("QFQ", start, True),
-                    ("STATUS", start if status_history else end, False))}
-
-    def series(self, series: str, kind: str, symbol: str, start: str, end: str,
-               visible: datetime, *, anchor: bool = False):
-        """按相同交易日筛选规则读取冻结证据。"""
-        candidates = self.indexed.get((series, kind, symbol), ())
-        latest = {}
-        for row in candidates:
-            available = datetime.fromisoformat(row.available_at)
-            if available > visible or row.trade_date > end:
-                continue
-            old = latest.get(row.trade_date)
-            if old is None or (available, row.revision_id) > (datetime.fromisoformat(old.available_at), old.revision_id):
-                latest[row.trade_date] = row
-        before = max((day for day in latest if day < start), default=None) if anchor else None
-        return [latest[day] for day in sorted(latest) if day >= start or day == before]

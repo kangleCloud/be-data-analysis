@@ -1,12 +1,12 @@
 """按研究冻结证据生成可复核的原价观察位置。"""
 
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import InvalidOperation
 from math import isfinite
 from statistics import fmean
 
-from app.quant.history import PRICE_FIELDS, adjusted_rows
-from app.quant.store import PinnedSeries
+from app.quant.history import round_price_to_cent, PRICE_FIELDS, adjusted_rows
+from app.quant.evidence import PinnedSeries
 from app.quant.strategy import ResearchStrategy
 
 
@@ -22,10 +22,6 @@ def _positive(value) -> bool:
 
 def _nonnegative(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value >= 0
-
-
-def _cents(value: float) -> float:
-    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _raw_bar(body: dict) -> bool:
@@ -111,7 +107,7 @@ def price_plan(strategy: ResearchStrategy | None, frozen: PinnedSeries, symbol: 
     if not all(_positive(level) for level in levels):
         return plan_status(strategy, "INSUFFICIENT", "前复权价位无法换算为研究日原价"), evidence
     try:
-        low, high, exit_price, invalidation = (_cents(value) for value in levels)
+        low, high, exit_price, invalidation = (round_price_to_cent(value) for value in levels)
     except InvalidOperation:
         return plan_status(strategy, "INSUFFICIENT", "前复权价位无法换算为研究日原价"), evidence
     if not 0 < invalidation <= low < high < exit_price:
