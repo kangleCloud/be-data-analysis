@@ -16,8 +16,9 @@ from app.quant.nightly_retry import FAILURE_MESSAGES, can_retry, reference_retry
 from app.quant.research import _evidence_batches, _qualification, _restore_snapshot
 from app.quant.store import MySQLStore, PinnedSeries, Revision, digest, universe_key
 from app.quant.tail_signals import (
-    STRATEGY_VERSION, SUPPORTED_STRATEGY_VERSIONS, IndustryInput, StockInput, confirm_tail, decision_counts,
-    market_context, minute_ready, number, rank_daily, sector_tail_return,
+    COUNTED_MINUTE_REASONS, LEGACY_STRATEGY_VERSION, MINUTE_INTRADAY_GAP, STRATEGY_VERSION,
+    SUPPORTED_STRATEGY_VERSIONS, IndustryInput, StockInput, confirm_tail, decision_counts, intraday_minute_proof,
+    market_context, minute_issue, number, rank_daily, sector_tail_return,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -29,6 +30,8 @@ MAIN_GROUP = "MAIN"
 SW_LEVEL_ONE_COUNT = 31
 REPORT_FIRST_CHECK = time(17, 30)
 RETURN_OFFSETS = (21, 6, 2, 1)
+STOCK_MINUTE_SERIES = {1: "MINUTE1", 5: "MINUTE5", 15: "MINUTE15"}
+MINUTE_COVERAGE_COUNTS = ("reconciled", "missingAnchor", "missingContinuous", "missingClose", "unverifiedIntraday")
 
 
 @dataclass(frozen=True)
@@ -207,7 +210,8 @@ def _metadata(key: EvidenceKey, revision: Revision | None, *, status: str,
 
 def _returned_metadata(key: EvidenceKey, records: list[dict], observed: datetime) -> dict:
     """记录上游实际返回的日期与时点，成员快照没有可冒充交易日的源字段。"""
-    date_field = {SW_DAY: "发布日期", SW_MINUTE: "日期", "MINUTE1": "day", "DAILY": "date"}.get(key.series)
+    stock_minute = key.series in STOCK_MINUTE_SERIES.values()
+    date_field = "day" if stock_minute else {SW_DAY: "发布日期", SW_MINUTE: "日期", "DAILY": "date"}.get(key.series)
     if date_field is None:
         return {"observedAt": observed.isoformat(), "returnedTradeDate": None, "latestPoint": None}
     dates, points = set(), defaultdict(list)
@@ -216,7 +220,7 @@ def _returned_metadata(key: EvidenceKey, records: list[dict], observed: datetime
         try:
             stamp = date_text(raw[:10])
             point = (time.fromisoformat(str(row.get("时间", ""))) if key.series == SW_MINUTE
-                     else datetime.fromisoformat(raw).time() if key.series == "MINUTE1" else None)
+                     else datetime.fromisoformat(raw).time() if stock_minute else None)
         except ValueError:
             continue
         dates.add(stamp)
@@ -233,6 +237,8 @@ def _coverage(state: dict) -> list[dict]:
     for group in state.get("industryEvidence", {}).values():
         entries.extend(group.values())
     entries.extend(state.get("stockEvidence", {}).values())
+    for group in state.get("stockAggregateEvidence", {}).values():
+        entries.extend(group.values())
     entries.extend(state.get("indexEvidence", {}).values())
     return sorted(entries, key=lambda row: (row["series"], row["symbol"], row["tradeDate"]))
 
@@ -256,6 +262,14 @@ def _retry_due(records, cutoff: datetime) -> str | None:
     dates = [datetime.fromisoformat(row["retryAt"]) for row in records if row.get("retryAt")]
     when = min(dates, default=None)
     return when.isoformat() if when is not None and when < cutoff else None
+
+
+def _stock_minute_key(period: int, symbol: str, day: str) -> EvidenceKey:
+    return EvidenceKey(STOCK_MINUTE_SERIES[period], "STOCK", symbol, day, SINA_SOURCE)
+
+
+def _usable_stock_minute(rows: list[dict], daily: dict | None, version: str) -> bool:
+    return minute_issue(rows, daily, version=version) in (None, MINUTE_INTRADAY_GAP)
 
 
 class TailResearch:
@@ -292,7 +306,7 @@ class TailResearch:
                  normalize: Callable, *, valid: Callable = bool, prior: PinnedSeries | None = None,
                  allow_fetch: bool = True, provisional: bool = False,
                  invalid_reason: str = "资料尚未通过核验", previous: dict | None = None,
-                 timed_retry: bool = True) -> tuple[Revision | None, dict]:
+                 timed_retry: bool = True, retain_partial: bool = False) -> tuple[Revision | None, dict]:
         now = self.clock()
         archived = self._archived(key, min(now, cutoff), prior, valid=valid)
         status = "PREFETCHED" if provisional else "READY"
@@ -342,7 +356,7 @@ class TailResearch:
                               if timed_retry else details)
         try:
             body = normalize(records)
-            if not body or not valid(body):
+            if not body or not (retain_partial or valid(body)):
                 details["reason"] = invalid_reason
                 issue = {"code": "MISSING_TRADE_DATE"} if key.series in (SW_MINUTE, "MINUTE1") else {"code": "FORMAT"}
                 return archived, _retry(details, previous, issue, observed, cutoff) if timed_retry else details
@@ -356,9 +370,12 @@ class TailResearch:
         refs = self.store.save_series(key.series, key.kind, key.symbol, {key.day: body},
                                       key.source, function, observed, job=job)
         revision = _latest(key.series, key.kind, key.symbol, key.day, cutoff, self.store.pinned(refs))
-        if revision is None or not valid(revision.body):
-            details["reason"] = invalid_reason
-            return archived, details
+        if revision is None:
+            return archived, {**details, "reason": invalid_reason}
+        if not valid(revision.body):
+            details.update(revisionId=revision.revision_id, reason=invalid_reason)
+            issue = {"code": "MISSING_TRADE_DATE"} if retain_partial else {"code": "FORMAT"}
+            return revision, _retry(details, previous, issue, observed, cutoff) if timed_retry else details
         return revision, _metadata(key, revision, status=status,
                                    reason="等待同日申万日报正式收盘确认" if provisional else None)
 
@@ -497,10 +514,13 @@ class TailResearch:
             for code in sorted({row["industryCode"] for row in eligible}):
                 self._industry_tail(job, state, code, report[day][code]["close"], cutoff, prior, version)
         entries = state.setdefault("stockEvidence", {})
+        aggregate_entries = state.setdefault("stockAggregateEvidence", {})
         scopes = {entry["symbol"] for entry in eligible}
 
         def update_retry() -> None:
             requests = [item for symbol, item in entries.items() if symbol in scopes]
+            requests.extend(item for symbol, group in aggregate_entries.items() if symbol in scopes
+                            and entries.get(symbol, {}).get("status") != "READY" for item in group.values())
             requests.extend(item for stamp, item in state.get("reportEvidence", {}).items() if stamp != day)
             requests.extend(state.get("indexEvidence", {}).values())
             state["stockRetryAt"] = _retry_due(requests, cutoff)
@@ -515,12 +535,28 @@ class TailResearch:
                 break
             symbol = row["symbol"]
             was_ready = entries.get(symbol, {}).get("status") == "READY"
-            _, details = self._capture(job, EvidenceKey("MINUTE1", "STOCK", symbol, day, SINA_SOURCE),
-                cutoff, lambda budget: self.provider.minute("STOCK", symbol, 1, budget=budget),
-                lambda rows: normalize_minute_window([row for row in rows if str(row["day"])[:10] == day]).get(day),
-                valid=lambda bars: minute_ready(bars, daily.stocks[symbol].daily_bar), prior=prior,
-                invalid_reason="个股分钟未通过同日收盘量价或分时均价核验", previous=entries.get(symbol))
+            daily_bar = daily.stocks[symbol].daily_bar
+            revision, details = self._stock_minute(job, symbol, day, 1, cutoff, prior, entries.get(symbol),
+                valid=lambda bars: _usable_stock_minute(bars, daily_bar, version), retain_partial=version == STRATEGY_VERSION)
             entries[symbol] = details
+            if version == STRATEGY_VERSION and revision is not None:
+                reason = minute_issue(revision.body, daily_bar, version=version)
+                if reason == MINUTE_INTRADAY_GAP:
+                    aggregates = aggregate_entries.setdefault(symbol, {})
+                    five, aggregates["5"] = self._stock_minute(job, symbol, day, 5, cutoff, prior, aggregates.get("5"))
+                    details.update(status="MISSING", reason=reason)
+                    self._checkpoint(job, state)
+                    supplements = {5: five.body} if five else {}
+                    if five and intraday_minute_proof(revision.body, five.body) == "NEEDS_FIFTEEN":
+                        fifteen, aggregates["15"] = self._stock_minute(job, symbol, day, 15, cutoff, prior,
+                                                                      aggregates.get("15"))
+                        if fifteen:
+                            supplements[15] = fifteen.body
+                    reason = minute_issue(revision.body, daily_bar, version=version, supplements=supplements)
+                if reason is not None and details.get("observedAt") == revision.captured_at:
+                    details.update(status="MISSING", reason=reason)
+                elif reason is None:
+                    details.update(status="READY", reason=None)
             state["stockReady"] += (details["status"] == "READY") - was_ready
             update_retry()
             self._checkpoint(job, state)
@@ -536,6 +572,15 @@ class TailResearch:
             update_retry()
             self._checkpoint(job, state)
         return state
+
+    def _stock_minute(self, job: dict, symbol: str, day: str, period: int, cutoff: datetime,
+                      prior: PinnedSeries | None, previous: dict | None, *, valid: Callable = bool,
+                      retain_partial: bool = False) -> tuple[Revision | None, dict]:
+        return self._capture(job, _stock_minute_key(period, symbol, day), cutoff,
+            lambda budget: self.provider.minute("STOCK", symbol, period, budget=budget),
+            lambda rows: normalize_minute_window([row for row in rows if str(row["day"])[:10] == day]).get(day),
+            valid=valid, prior=prior, previous=previous, retain_partial=retain_partial,
+            invalid_reason="个股分钟未通过同日收盘量价或分时均价核验" if period == 1 else "个股聚合分钟资料不完整")
 
     def staged_rows(self, state: dict, day: str, cutoff: datetime) -> dict[str, list[dict]]:
         """封存阶段覆盖和已可见修订，原短期研究缺失时也保留已采证据。"""
@@ -574,10 +619,20 @@ class TailResearch:
                             daily.benchmark, daily.benchmark_20d, market)
         eligible = [row for row in ranked if row.get("sectorQualified")]
         for symbol in sorted({row["symbol"] for row in eligible}):
-            revision = self._archived(EvidenceKey("MINUTE1", "STOCK", symbol, day, SINA_SOURCE), cutoff, prior,
-                                     valid=lambda bars: minute_ready(bars, daily.stocks[symbol].daily_bar))
-            if revision is not None:
-                refs.add(revision.revision_id)
+            revision = self._archived(_stock_minute_key(1, symbol, day), cutoff, prior,
+                                     valid=lambda bars: _usable_stock_minute(bars, daily.stocks[symbol].daily_bar, version))
+            if revision is None:
+                continue
+            refs.add(revision.revision_id)
+            if version == STRATEGY_VERSION and minute_issue(revision.body, daily.stocks[symbol].daily_bar,
+                                                           version=version) == MINUTE_INTRADAY_GAP:
+                five = self._archived(_stock_minute_key(5, symbol, day), cutoff, prior)
+                if five is not None:
+                    refs.add(five.revision_id)
+                    if intraday_minute_proof(revision.body, five.body) == "NEEDS_FIFTEEN":
+                        fifteen = self._archived(_stock_minute_key(15, symbol, day), cutoff, prior)
+                        if fifteen is not None:
+                            refs.add(fifteen.revision_id)
         for code, row in report.get(day, {}).items():
             revision = self._archived(EvidenceKey(SW_MINUTE, "INDEX", code, day, SW_SOURCE), cutoff, prior,
                                       valid=lambda bars: sector_tail_return(bars, row["close"], version=version) is not None)
@@ -623,7 +678,7 @@ class TailResearch:
             retained_ids = (original["revisionIds"] if original
                             else self.store.evidence_ids(job["owner_id"], prior["jobId"]))
             retained = self.store.pinned(retained_ids) if retained_ids else None
-            version = (original or {}).get("strategyVersion", STRATEGY_VERSION)
+            version = STRATEGY_VERSION
             cutoff = datetime.max.replace(tzinfo=SHANGHAI)
             previous = daily.dates[-2] if len(daily.dates) >= 2 else None
             state = self.stage_industry(repair_job, {}, previous, cutoff, prior=retained, version=version,
@@ -650,6 +705,7 @@ class TailResearch:
         if daily.missing_universe:
             market.update(marketStatus="UNVERIFIED", marketReason="父研究市场范围或日历存在证据缺口")
         report, members, minutes, tails = {}, {}, {}, {}
+        supplements = defaultdict(dict)
         for (series, kind, symbol) in pinned.indexed:
             if series == SW_DAY and daily.dates:
                 for revision in pinned.series(series, kind, symbol, daily.dates[0], day, cutoff):
@@ -660,21 +716,31 @@ class TailResearch:
                     continue
                 target = {SW_MEMBERS: members, "MINUTE1": minutes, SW_MINUTE: tails}[series]
                 target[symbol] = revision.body
+            elif version_id == STRATEGY_VERSION and kind == "STOCK" and series in ("MINUTE5", "MINUTE15"):
+                revision = _latest(series, kind, symbol, day, cutoff, pinned)
+                if self._usable(EvidenceKey(series, kind, symbol, day, SINA_SOURCE), revision, cutoff):
+                    supplements[symbol][int(series.removeprefix("MINUTE"))] = revision.body
         industries = _observed_industries(report, members, daily.dates)
         rows = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market)
         tail_returns = {code: sector_tail_return(points, report[day][code]["close"], version=version_id)
                         for code, points in tails.items() if code in report.get(day, {})}
-        candidates = confirm_tail(rows, daily.stocks, minutes, tail_returns, version=version_id)
+        candidates = confirm_tail(rows, daily.stocks, minutes, tail_returns, version=version_id, supplements=supplements)
         counts = decision_counts(candidates)
         reasons = [market["marketReason"]] if market["marketReason"] else []
+        non_minute_reasons = list(reasons)
         if counts["unverifiedCount"] and not reasons:
-            if version_id == STRATEGY_VERSION:
+            if version_id != LEGACY_STRATEGY_VERSION:
                 gaps = Counter(row["reason"] for row in candidates if row["decision"] == "UNVERIFIED")
-                reasons.extend(f"{reason}（{count}只）" for reason, count in sorted(gaps.items()))
+                for reason, count in sorted(gaps.items()):
+                    message = f"{reason}（{count}只）"
+                    reasons.append(message)
+                    if reason not in COUNTED_MINUTE_REASONS:
+                        non_minute_reasons.append(message)
             else:
                 reasons.append("部分候选缺少行业、同业或尾盘证据")
         if not counts["selectedCount"] and not reasons:
             reasons.append("无满足联合选股条件的候选")
+            non_minute_reasons = list(reasons)
         auxiliary = {}
         if len(daily.dates) >= 2:
             prices = {row.trade_date: row.body["close"]
@@ -687,6 +753,10 @@ class TailResearch:
                   "evidenceCutoff": cutoff.isoformat(), "universeRevisionId": daily.universe_revision_id,
                   "assetType": "STOCK", "group": MAIN_GROUP, "strategyVersion": version_id,
                   "dataVersion": version, "reasons": reasons, **market, **auxiliary, **counts}
+        if version_id == STRATEGY_VERSION:
+            result["minuteCoverage"] = {f"{key}Count": sum(bool(row.get("minuteCoverage", {}).get(key))
+                                                            for row in candidates) for key in MINUTE_COVERAGE_COUNTS}
+            result["nonMinuteReasons"] = non_minute_reasons
         collected = sorted({*frozen["revisionIds"], *frozen.get("auditRevisionIds", ())})
         rows = {"candidates": candidates, "evidence": _evidence_batches(collected)}
         if "coverage" in frozen:

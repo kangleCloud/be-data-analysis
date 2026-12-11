@@ -4,14 +4,15 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, time
-from math import isfinite
+from math import fsum, isfinite
 from statistics import fmean, median
 
 from app.quant.history import SINA_SOURCE
 
 LEGACY_STRATEGY_VERSION = "short-sector-tail-1"
-STRATEGY_VERSION = "short-sector-tail-2"
-SUPPORTED_STRATEGY_VERSIONS = (LEGACY_STRATEGY_VERSION, STRATEGY_VERSION)
+V2_STRATEGY_VERSION = "short-sector-tail-2"
+STRATEGY_VERSION = "short-sector-tail-3"
+SUPPORTED_STRATEGY_VERSIONS = (LEGACY_STRATEGY_VERSION, V2_STRATEGY_VERSION, STRATEGY_VERSION)
 BASE_FACTORS = frozenset(("amount_20d", "volatility_20d", "macd_confirmation", "kdj_confirmation",
                           "volume_confirmation", "turnover_confirmation"))
 TAIL_PRIORITY = {"BREAKOUT_PULLBACK": 0, "ABOVE_VWAP_RISE": 1, "VWAP_SUPPORT": 2}
@@ -20,6 +21,13 @@ MINUTE_COVERAGE_GAP = "个股1分钟尾盘时间点或收盘记录不全"
 MINUTE_PRICE_GAP = "个股分钟价格与日线开高低收不一致"
 MINUTE_AMOUNT_GAP = "个股分钟成交额缺失或不一致，无法计算分时均价"
 MINUTE_VOLUME_GAP = "个股分钟累计股数与日线不一致"
+MINUTE_ANCHOR_GAP = "个股14:30锚点缺失"
+MINUTE_CONTINUOUS_GAP = "个股14:31–14:57尾盘连续竞价分钟缺失"
+MINUTE_CLOSE_GAP = "个股15:00收盘分钟缺失"
+MINUTE_INTRADAY_GAP = "个股盘中分钟缺点待量额核验"
+COUNTED_MINUTE_REASONS = {MINUTE_ANCHOR_GAP, MINUTE_CONTINUOUS_GAP, MINUTE_CLOSE_GAP, MINUTE_INTRADAY_GAP}
+# 新浪成交额按人民币元归一化，跨周期累计允许一分的舍入差。
+SINA_BUCKET_AMOUNT_PRECISION = .01
 
 
 def _minute_points(start: time, end: time) -> set[time]:
@@ -30,6 +38,101 @@ def _minute_points(start: time, end: time) -> set[time]:
 REGULAR_MINUTE_POINTS = frozenset(
     _minute_points(time(9, 31), time(11, 30)) | _minute_points(time(13, 1), AUCTION_START) | {CLOSE_TIME}
 )
+CONTINUOUS_TAIL_POINTS = _minute_points(time(14, 31), AUCTION_START)
+
+
+@dataclass(frozen=True)
+class MinuteGaps:
+    """原始一分钟线的缺失范围。"""
+
+    anchor: bool
+    continuous: bool
+    close: bool
+    early: tuple[time, ...]
+
+    @property
+    def critical(self) -> bool:
+        """任一尾盘关键点缺失都不能通过。"""
+        return self.anchor or self.continuous or self.close
+
+
+def minute_gaps(rows: list[dict]) -> MinuteGaps:
+    """按实际一分钟时点区分盘中缺点和尾盘关键缺点。"""
+    points = {datetime.fromisoformat(row["time"]).time() for row in rows}
+    return MinuteGaps(TAIL_START not in points, not CONTINUOUS_TAIL_POINTS.issubset(points),
+                      CLOSE_TIME not in points,
+                      tuple(sorted(point for point in REGULAR_MINUTE_POINTS - points if point < TAIL_START)))
+
+
+def _bucket_end(point: time, period: int) -> time:
+    minute = point.hour * 60 + point.minute
+    return time(*divmod((minute + period - 1) // period * period, 60))
+
+
+def _bucket_matches(minutes: list[dict], block: dict) -> bool:
+    volume, amount = number(block.get("volume")), number(block.get("amount"))
+    if volume is None or amount is None or volume < 0 or (volume > 0 and amount <= 0) or (volume == 0 and amount != 0):
+        return False
+    for minute in minutes:
+        shares, value = number(minute.get("volume")), number(minute.get("amount"))
+        if (shares is None or shares < 0 or (shares > 0 and (value is None or value <= 0))
+                or (shares == 0 and value not in (0, None))):
+            return False
+    return (volume == fsum(row["volume"] for row in minutes)
+            and abs(amount - fsum(row.get("amount") or 0 for row in minutes)) <= SINA_BUCKET_AMOUNT_PRECISION)
+
+
+def intraday_minute_proof(rows: list[dict], five: list[dict], fifteen: list[dict] | None = None) -> str:
+    """核验盘中缺点桶量额。五分钟缺桶才用十五分钟补充。"""
+    gaps = minute_gaps(rows)
+    if gaps.critical or not gaps.early or not five:
+        return "UNVERIFIED"
+    trade_day = datetime.fromisoformat(rows[0]["time"]).date()
+    minutes = {}
+    for row in rows:
+        stamp = datetime.fromisoformat(row["time"])
+        if stamp.date() != trade_day:
+            return "UNVERIFIED"
+        if stamp.time() in REGULAR_MINUTE_POINTS:
+            if stamp.time() in minutes:
+                return "UNVERIFIED"
+            minutes[stamp.time()] = row
+
+    def endpoints(records: list[dict], period: int) -> dict:
+        result = {}
+        for row in records:
+            stamp = datetime.fromisoformat(row["time"])
+            point = stamp.time()
+            if stamp.date() == trade_day and point in REGULAR_MINUTE_POINTS and point == _bucket_end(point, period):
+                if point in result:
+                    return {}
+                result[point] = row
+        return result
+
+    five_ends = endpoints(five, 5)
+    if not five_ends:
+        return "UNVERIFIED"
+    missing_buckets = set()
+    for end in sorted({_bucket_end(point, 5) for point in gaps.early}):
+        if end not in five_ends:
+            missing_buckets.add(_bucket_end(end, 15))
+        elif not _bucket_matches([row for point, row in minutes.items() if _bucket_end(point, 5) == end],
+                                 five_ends[end]):
+            return "UNVERIFIED"
+    if not missing_buckets:
+        return "RECONCILED"
+    if not fifteen:
+        return "NEEDS_FIFTEEN"
+    fifteen_ends = endpoints(fifteen, 15)
+    for end in missing_buckets:
+        block_minutes = {point: row for point, row in minutes.items() if _bucket_end(point, 15) == end}
+        if end not in fifteen_ends or not _bucket_matches(list(block_minutes.values()), fifteen_ends[end]):
+            return "UNVERIFIED"
+        for five_end, block in five_ends.items():
+            if _bucket_end(five_end, 15) == end and not _bucket_matches(
+                    [row for point, row in block_minutes.items() if _bucket_end(point, 5) == five_end], block):
+                return "UNVERIFIED"
+    return "RECONCILED"
 
 
 @dataclass(frozen=True)
@@ -227,14 +330,20 @@ def sector_tail_return(rows: list[dict], close: float, *, version: str = STRATEG
     return close / anchor - 1
 
 
-def _minute_evidence(rows: list[dict], daily: dict, *,
-                     version: str = STRATEGY_VERSION) -> tuple[tuple[list[dict], list[dict], dict] | None, str | None]:
+def _minute_evidence(rows: list[dict], daily: dict, *, version: str = STRATEGY_VERSION,
+                     supplements: dict[int, list[dict]] | None = None
+                     ) -> tuple[tuple[list[dict], list[dict], dict] | None, str | None]:
     points = {datetime.fromisoformat(row["time"]).time(): row for row in rows}
     pre_points = sorted(point for point in points if OPEN_TIME <= point <= TAIL_START)
     active_points = sorted(point for point in points if TAIL_START < point <= AUCTION_START)
     pre = [points[point] for point in pre_points]
     active = [points[point] for point in active_points]
     close = points.get(CLOSE_TIME)
+    gaps = minute_gaps(rows) if version == STRATEGY_VERSION else None
+    if gaps is not None and gaps.critical:
+        if gaps.anchor:
+            return None, MINUTE_ANCHOR_GAP
+        return None, MINUTE_CONTINUOUS_GAP if gaps.continuous else MINUTE_CLOSE_GAP
     if not pre or TAIL_START not in points or len(active) != 27 or close is None:
         return None, MINUTE_COVERAGE_GAP
     if abs(close["close"] - daily["close"]) > .005:
@@ -256,25 +365,45 @@ def _minute_evidence(rows: list[dict], daily: dict, *,
     volume_gap = daily["volume"] - running_volume
     if not running_volume or volume_gap < -.5:
         return None, MINUTE_VOLUME_GAP
+    needs_reconciliation = False
     if volume_gap > .5:
         source = daily.get("dailySource")
         if version == LEGACY_STRATEGY_VERSION or source != SINA_SOURCE or daily.get("amountSource", source) != source:
             return None, MINUTE_VOLUME_GAP
-        # 日线可纳入盘后成交。仅在常规分钟序列逐点齐全且同源日线量额更高时，按分钟覆盖范围计算均价。
-        if (set(pre_points) | set(active_points) | {CLOSE_TIME}) != REGULAR_MINUTE_POINTS:
-            return None, MINUTE_COVERAGE_GAP
+        # 日线可纳入盘后成交。分钟覆盖需完整，或在新版继续核验盘中缺点。
+        observed_points = set(pre_points) | set(active_points) | {CLOSE_TIME}
+        sparse_allowed = gaps is not None and gaps.early and observed_points <= REGULAR_MINUTE_POINTS
+        if observed_points != REGULAR_MINUTE_POINTS:
+            if not sparse_allowed:
+                return None, MINUTE_COVERAGE_GAP
+            needs_reconciliation = True
         daily_amount = number(daily.get("amount"))
         if daily_amount is None or daily_amount <= running_amount:
             return None, MINUTE_AMOUNT_GAP
     if any(row["vwap"] is None for row in [*active, close]):
         return None, MINUTE_AMOUNT_GAP
+    if needs_reconciliation:
+        supplements = supplements or {}
+        if intraday_minute_proof(rows, supplements.get(5, []), supplements.get(15)) != "RECONCILED":
+            return None, MINUTE_INTRADAY_GAP
+        close["reconciledIntraday"] = True
     close["cumulativeVolume"] = running_volume
     return (pre, active, close), None
 
 
-def minute_ready(rows: list[dict], daily: dict | None) -> bool:
+def minute_ready(rows: list[dict], daily: dict | None, *, version: str = STRATEGY_VERSION,
+                 supplements: dict[int, list[dict]] | None = None) -> bool:
     """只有可完成收盘对账的分钟归档可以跳过源补采。"""
-    return bool(daily and _minute_evidence([dict(row) for row in rows], daily)[0] is not None)
+    return minute_issue(rows, daily, version=version, supplements=supplements) is None
+
+
+def minute_issue(rows: list[dict], daily: dict | None, *, version: str = STRATEGY_VERSION,
+                 supplements: dict[int, list[dict]] | None = None) -> str | None:
+    """给出原始分钟证据首先未通过的校验。"""
+    if daily is None:
+        return "缺少个股分钟或日线归档"
+    _, reason = _minute_evidence([dict(row) for row in rows], daily, version=version, supplements=supplements)
+    return reason
 
 
 def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInput) -> tuple[str | None, float | None]:
@@ -315,7 +444,8 @@ def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInpu
 
 
 def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[str, list[dict]],
-                 industry_tails: dict[str, float | None], *, version: str = STRATEGY_VERSION) -> list[dict]:
+                 industry_tails: dict[str, float | None], *, version: str = STRATEGY_VERSION,
+                 supplements: dict[str, dict[int, list[dict]]] | None = None) -> list[dict]:
     """使用同业尾盘和个股完整分钟证据确认形态、排名。"""
     for row in rows:
         if not row.get("sectorQualified"):
@@ -324,8 +454,16 @@ def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[
         stock = stocks[symbol]
         minute_rows = [dict(bar) for bar in minutes.get(symbol, ())]
         tail = industry_tails.get(row["industryCode"])
-        evidence, gap = (_minute_evidence(minute_rows, stock.daily_bar, version=version) if minute_rows and stock.daily_bar
+        extra = (supplements or {}).get(symbol)
+        evidence, gap = (_minute_evidence(minute_rows, stock.daily_bar, version=version, supplements=extra)
+                         if stock.daily_bar and (minute_rows or version == STRATEGY_VERSION)
                          else (None, "缺少个股分钟或日线归档"))
+        if version == STRATEGY_VERSION:
+            gaps = minute_gaps(minute_rows)
+            row["minuteCoverage"] = {"reconciled": bool(evidence and evidence[-1].get("reconciledIntraday")),
+                                     "missingAnchor": gaps.anchor,
+                                     "missingContinuous": gaps.continuous, "missingClose": gaps.close,
+                                     "unverifiedIntraday": gap == MINUTE_INTRADAY_GAP}
         if evidence is None:
             if version == LEGACY_STRATEGY_VERSION:
                 gap = "个股尾盘分钟、收盘对账或分时均价证据不足"
