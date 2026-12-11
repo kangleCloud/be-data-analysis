@@ -20,7 +20,9 @@ from app.quant.overnight import simulate_overnight
 from app.quant.pool import Instrument
 from app.quant.requests import OVERNIGHT_DAILY, parameters_for
 from app.quant.research import COVERAGE_VERSION, QuantResearch, _evidence_batches, supports_replay
-from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
+from app.quant.evidence import three_year_boundary
+from app.quant.lease import LeaseLostError
+from app.quant.repository.mysql_store import MarketDataDeadlockError
 from app.quant.tail_research import TailResearch, minute_policy_for_store
 from app.quant.tail_signals import STRATEGY_VERSION
 from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, quant_job_id, source_attempt_check

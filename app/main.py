@@ -21,7 +21,7 @@ from app.api.stock_monitor import create_monitor_router
 from app.api.quant_jobs import create_quant_jobs_router
 from app.calendar.scheduler import calendar_lifecycle
 from app.quant.lifecycle import quant_lifecycle
-from app.quant.store import MySQLStore
+from app.quant.repository.mysql_store import MySQLStore
 
 LOGGER = logging.getLogger(__name__)
 

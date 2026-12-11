@@ -4,13 +4,17 @@ from datetime import date, datetime, time, timezone
 import json
 from typing import Any
 
+from sqlalchemy import column, literal_column, select, table
+
 from app.quant.fundamental_data import PUBLIC_NOTICE, THS_FUNCTION, next_trading_dates, notice_risks, notice_visibility, recent_periods
 from app.quant.history import SHANGHAI
-from app.quant.store import MySQLStore, canonical, three_year_boundary, universe_key, utc, write_batches
+from app.quant.evidence import canonical, three_year_boundary, universe_key
+from app.quant.repository.mysql_store import JOB_TABLE, MySQLStore, utc, write_batches
 
 
 REPORT_SERIES = "FUND_REPORT"
 _BATCH = 500
+_RESEARCH_ROWS = table("quant_analysis_row", column("job_id"), column("section"))
 
 
 class FundamentalStore:
@@ -21,14 +25,20 @@ class FundamentalStore:
 
     def research_cutoff(self, owner: str, job: str, symbol: str) -> tuple[str, str] | None:
         """只读取请求人可见的成功研究及其中归档的证券。"""
-        with self.database.cursor() as cursor:
-            cursor.execute("""SELECT job.result->>'$.asOf' AS as_of, job.result->>'$.signalAt' AS signal_at
-                FROM quant_analysis_job AS job WHERE job.job_id=%s AND job.owner_id IN (%s,'SYSTEM')
-                    AND job.kind='RESEARCH' AND job.status='SUCCEEDED'
-                    AND EXISTS (SELECT 1 FROM quant_analysis_row AS r WHERE r.job_id=job.job_id
-                        AND r.section IN ('coverage','candidates') AND r.body->>'$.assetType'='STOCK'
-                        AND r.body->>'$.symbol'=%s)""", (job, owner, symbol))
-            row = cursor.fetchone()
+        task, entry = JOB_TABLE.c, _RESEARCH_ROWS.c
+        has_symbol = select(1).where(
+            entry.job_id == task.job_id,
+            entry.section.in_(("coverage", "candidates")),
+            literal_column("quant_analysis_row.body->>'$.assetType'") == "STOCK",
+            literal_column("quant_analysis_row.body->>'$.symbol'") == symbol,
+        ).exists()
+        query = select(literal_column("result->>'$.asOf'").label("as_of"),
+                       literal_column("result->>'$.signalAt'").label("signal_at")).where(
+            task.job_id == job, task.owner_id.in_((owner, "SYSTEM")), task.kind == "RESEARCH",
+            task.status == "SUCCEEDED", has_symbol,
+        )
+        with self.database.read_transaction() as connection:
+            row = connection.execute(query).mappings().first()
         return (row["as_of"], row["signal_at"]) if row and row["as_of"] and row["signal_at"] else None
 
     def view(self, symbol: str, as_of: str, signal_at: str, *, include_latest: bool = True) -> dict:

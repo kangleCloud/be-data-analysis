@@ -6,7 +6,7 @@ from typing import Any
 
 import requests
 
-from app.calendar.service import AkShareCalendarSource, CALENDAR_FUNCTION
+from app.providers.akshare_calendar import CALENDAR_FUNCTION, AkShareCalendarSource
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.runtime.source_execution import SourceCall, SourceExecutor
 

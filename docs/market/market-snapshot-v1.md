@@ -1,7 +1,5 @@
 # 市场快照 V1 契约
 
-本说明纳入[v1.0.0工作树文档归档](../../../docs/releases/v1.0.0.md)；公开V1及`schemaVersion=1`保持不变，归档不等同生产发布。
-
 `be-data-analysis` 向 Redis DB 2 的 `stock:market:v1:snapshot` 写入普通 UTF-8 JSON 字符串，不设 TTL。每次发布分配唯一 `snapshotId`。同一 Redis 事务写入快照并向 `stock:market:v1:updates` 发布 `{schemaVersion:1,snapshotId,previousSnapshotId,changedModules}`。`changedModules` 只列出相对上次快照内容变化的模块，含状态变化。旧缓存没有 `snapshotId` 时 `previousSnapshotId=null`，从新快照开始建立版本链。读取方可按版本获取快照并生成增量事件，遇缺口重新读取全量快照。
 
 ```json
@@ -84,6 +82,12 @@
 
 AKShare当前固定1.20.70；即时资金使用两页滑动窗口及两条线程独占的持久Session，额外名额拿不到即串行，完整审计后一次发布同批汇总与市场宽度。CLI `python -m app collect` 使用auto，不能绕过交易窗口、日历、锁、120秒间隔和冷却。同花顺每次实际HTTP启动至少间隔一秒。auto普通网络/超时/解析/数值校验仅当前模块冷却300秒，键为适用原模块键加`:ordinary`；401/403/429及明确风控两模式共享`stock:source-control:v1:risk:{group}`的7200秒保护，未知原因旧冷却等待自然到期。采集锁在长分页期间续租，发布前核验归属。窗口和取消规则见[采样调度](../runtime/sampling-scheduling.md)。
 
-交易日历由 `stock:calendar:v1:trading-days` 缓存提供。当天超出缓存日期范围时状态为 `UNKNOWN`，本轮不请求同花顺，旧成功模块降级为 `STALE`；没有旧数据则为 `ERROR`。上述时段、日历与锁约束适用于auto。内部POST显式`X-Collection-Mode: manual`复用同一采集逻辑，跳过普通冷却/间隔/采集锁/源配额，可窗口外刷新；无可靠源日期时tradeDate=null，只更新快照与实际采集时间、不新增日内点；HTTP共享限速、认证/风控、资源与事务保护保留。详情见[交易日历与内部任务 V1](../calendar/trading-calendar-jobs-v1.md)。
+交易日历由 `stock:calendar:v1:trading-days` 缓存提供。当天超出缓存日期范围时状态为 `UNKNOWN`，本轮不请求同花顺，旧成功模块降级为 `STALE`；没有旧数据则为 `ERROR`。上述时段、日历与锁约束适用于auto。内部POST显式`X-Collection-Mode: manual`复用同一采集逻辑，跳过普通冷却/间隔/采集锁，可窗口外刷新；无可靠源日期时tradeDate=null，只更新快照与实际采集时间、不新增日内点；共享三层配额、HTTP 限速、认证及风控、资源与事务保护保留。详情见[交易日历与内部任务 V1](../calendar/trading-calendar-jobs-v1.md)。
 
 来源：[AKShare 股票数据文档](https://akshare.akfamily.xyz/data/stock/stock.html)。
+
+## 隔离环境联调
+
+1. 将开发配置指向联调 Redis。从仓库根目录按 [启动说明](../../README.md#本地运行)启动服务。在交易日采集窗口中用 `APP_ENV=dev python -m app collect` 执行一轮，或在授权环境使用[本机手动刷新](../calendar/trading-calendar-jobs-v1.md)。
+2. 读取 `stock:market:v1:snapshot`，检查 `schemaVersion=1`、`provider=akshare`、`generatedAt` 和四个模块。金额单位为元，净流率使用流入加流出作为分母。数据时间和来源时间按上文口径展示。
+3. 两次自动采集至少间隔 120 秒。成功时仅追加真实采样点。源失败时按模块保留旧数据并标 `STALE`，没有旧数据时为 `ERROR/data=null`，失败轮次不增加曲线点。

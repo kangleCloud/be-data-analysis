@@ -5,7 +5,8 @@ from statistics import fmean, median
 
 from app.quant.history import SHANGHAI
 from app.quant.research import _qualification, _restore_snapshot
-from app.quant.store import MySQLStore, universe_key
+from app.quant.evidence import universe_key
+from app.quant.repository.mysql_store import MySQLStore
 from app.quant.tail_signals import number
 
 GROUPS = ("SHORT", "SECTOR", "TAIL")

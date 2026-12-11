@@ -23,7 +23,7 @@ from app.quant.nightly_retry import (
     nightly_data_job, reference_retry_at, source_issue,
 )
 from app.quant.security_names import snapshot_security_names
-from app.quant.store import PinnedSeries, digest, three_year_boundary, universe_key
+from app.quant.evidence import PinnedSeries, digest, three_year_boundary, universe_key
 from app.quant.strategy import ResearchStrategy
 from app.quant.universe import STOCK_BENCHMARK, STOCK_GROUP, UniverseSnapshot, sse_full_day_halts
 from app.runtime.source_execution import SourceBusyError, SourceControlError, check_source_attempt, completed, quant_job_id, source_batch

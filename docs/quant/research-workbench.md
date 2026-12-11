@@ -2,9 +2,9 @@
 
 ## 职责与运行依赖
 
-Python 负责行情采集、MySQL 入库、日频因子、回测、任务持久化及 DeepSeek。Java 通过内部接口传递已认证账号并展示结果。Redis 继续负责共享日历、来源执行配额、冷却和限频。日线以 AKShare 新浪为主，沪深主板不复权日线的缺口可由腾讯证券补采。回测由 AKQuant 执行。
+Python 负责行情采集、MySQL 入库、日频因子、回测、任务持久化及 DeepSeek。Java 通过内部接口传递已认证账号，Vue 管理端展示结果。Redis 继续负责共享日历、来源执行配额、冷却和限频。日线以 AKShare 新浪为主，沪深主板不复权日线的缺口可由腾讯证券补采。工作台新建回测使用 T+1 买入、T+2 卖出的日线模拟。三段式 API 使用 AKQuant，旧报告可查阅。 [回测口径](backtest.md)
 
-使用 Python 3.12、AKShare 1.20.70、AKQuant 0.4.7 及 MySQL 8.0 以上。部署前在独立研究库执行 `sql/quant_research.sql`，为 Python 配置该库读写权限。数据库启用 MySQL 的默认 `caching_sha2_password` 时由 PyMySQL 的 RSA 依赖支持。真实 MySQL 密码和 DeepSeek Key 放私有 `.env.dev` 或 `.env.prod`。配置样例见 `.env.example`。量化开启但未设置 `QUANT_MYSQL_HOST` 时，依赖研究库的接口返回未配置。
+使用 Python 3.12、AKShare 1.20.70、AKQuant 0.4.7 及 MySQL 8.0 以上。研究库通过 SQLAlchemy 与 PyMySQL 访问。部署前在独立研究库执行 `sql/quant_research.sql`，为 Python 配置该库读写权限。数据库启用 MySQL 的默认 `caching_sha2_password` 时由 PyMySQL 的 RSA 依赖支持。真实 MySQL 密码和 DeepSeek Key 放私有 `.env.dev` 或 `.env.prod`。配置样例见 `.env.example`。量化开启但未设置 `QUANT_MYSQL_HOST` 时，依赖研究库的接口返回未配置。
 
 `QUANT_ENABLED=false` 会关闭量化后台、全部量化内部接口和量化 CLI。仅补跑量化的配置和启动方式见 [本地仅启动量化补跑](../../README.md#本地仅启动量化补跑)。
 
@@ -77,8 +77,8 @@ APP_ENV=prod python -m app quant-backfill-security-names --after-job "$last_comp
 - 上游日线抓取以实际观察时间作为已知可见时间，历史行情下载日期不回填为市场当时的可见时间。股票成交额按已校验来源保存，缺少一致性证据时留空。即使行情已回补，缺乏历史资产状态、可见时间、基准或成交量证据仍会降低质量。分钟/逐笔的有限覆盖和空返回不代表完整交易日或零成交。
 - 日线修订保留价格行的 `source`、`sourceFunction` 与实际观察时间。跨源补额另保存 `amountSource`、`amountObservedAt`、`amountSourceVolume`（腾讯股数）和 `amountVolumeDifference`（腾讯减新浪股数，保留正负）。其修订从所需证据均已可见时生效。`sourceCounts` 按价格来源统计本次新保存的修订，`amountSupplementCount` 单列补额次数，`remainingGapCount` 只计仍缺数据的应采日期。`fallbackFailures` 记录仍未补齐的日期和原因。
 - 可从有依据的历史文件补充状态、权益、交易日历和模拟成交证据。导入前应独立核对证据出处、时间和单位，程序只能验证结构及交易口径。基准、无权益事件声明、涨跌停或开盘可成交量均不从行情推算。导入的历史 OHLCV 在进行回测前须核验股票成交量单位为股。
-- 因子使用同日可见的数据，先筛选再同策略同组比较。回测仅支持现有日频规则及三段时间区间，对无法确证权益或开盘的区间输出原因。AKQuant 策略适配器目前不支持分红等权益入账。
-- 新研究归档覆盖规则 `1.1.0`。已核验上市日前与确认全天停牌的交易日免采，复牌后重新计算连续窗口。缺少应交易日行情或必需基准、前复权、成交额证据时，显示缺口或待核验。证据齐全但观察天数不足时显示观察期未满，满足自身窗口的策略仍可参评。已确认 ST、*ST 和退市整理的证券显示风险状态并排除排名。归档保留计算使用的状态修订号。新研究与回测使用因子及策略版本 `2.0.0`，旧版归档可查，新版提供原证据重放。
+- 因子使用同日可见的数据，先筛选再同策略同组比较。隔夜回测使用一个日期区间，按实际交易日历选择 T+1 和 T+2。三段式 API 按归档证据核对各区间，缺少开盘或权益证据时说明原因。
+- 新研究归档覆盖规则 `1.1.0`。已核验上市日前与确认全天停牌的交易日免采，复牌后重新计算连续窗口。缺少应交易日行情或必需基准、前复权、成交额证据时，显示缺口或待核验。证据齐全但观察天数不足时显示观察期未满，满足自身窗口的策略仍可参评。已确认 ST、*ST 和退市整理的证券显示风险状态并排除排名。归档保留计算使用的状态修订号。新研究与回测使用因子及策略版本 `2.0.0`，旧版归档可查，支持的研究任务可按原证据重放。
 - 行情按上海交易日期滚动保留三个自然年，保留窗口起点所需的前序复权锚点。任务及结果明细按完成日期保留三年。后台以小批量清理，输入到期后原报告可读，无法再按原版本重放。
 - 夜间自动研究固定采集完成时刻为可见截止。手动提交的普通历史研究仍以研究日末为截止。经证据补采的受控重算继续使用原研究日及固定范围，可指定更晚的证据截止，结果标注 `recomputedAfterBackfill` 和 `signalAt`。只纳入研究日及之前的交易数据，旧结果和重放输入继续保留。
 
@@ -143,12 +143,13 @@ python -m app quant-import-evidence --file /path/to/reviewed-evidence.json
 | `COLLECT` | `{dataType:"DAILY",mode?,assetType?,group?,symbol?,symbols?,startDate?,endDate?}` 或 `{dataType:"MINUTE"或"TRADES",assetType:"STOCK",symbol,tradeDate,period?}` | 日线支持主板股票和显式指定代码的指数，整组补采使用主板股票。起止日期成对传入。默认 `FILL_GAPS` 只写缺口，`RECHECK` 重新核对并按变化追加修订。批量 `RECHECK` 的同类 `symbols` 与 `symbol` 互斥，且须明确起止日期。分钟周期为 1/5/15/30/60。采集结果保留所选日期、实际首末条和来源，分钟有已知源窗口时额外记录源窗口。 |
 | `COLLECT` | `{dataType:"FUNDAMENTALS",assetType:"STOCK",symbol}` | 单股基本面补采。完成摘要返回 `dataType,symbol,checkedAt,sourceStatus,reportCount,announcementCount`。 |
 | `RESEARCH` | `{asOf,strategy?,assetType?,group?}` | 对该日冻结的自动证券池生成隔夜候选。范围为 `STOCK/MAIN`，可省略。 |
-| `BACKTEST` | `{assetType,group,strategy,sampleIn,validation,sampleOut,costs,sourceJobId 或 symbols}` | 时间段各传 `{startDate,endDate}`，成本传佣金、最低佣金、卖出税费和滑点。选择本人或公开的归档研究任务，或传入自选的证券代码。归档证券池必须在样本内首日开盘前可见。回测使用 `STOCK/MAIN` 和 `sh000300` 基准，首领任务时固定范围。 |
+| `BACKTEST` | `{mode:"overnightDaily",assetType:"STOCK",group:"MAIN",strategy:"short",dateRange,costs}` | 工作台提交单区间。日期按交易日历顺延，成本使用佣金、卖出税费、最低佣金和每股滑点。 |
+| `BACKTEST` | `{assetType,group,strategy,sampleIn,validation,sampleOut,costs,sourceJobId 或 symbols}` | 已有三段式 API。每段传 `{startDate,endDate}`，成本传佣金、最低佣金、卖出税费和滑点费率。选择本人或公开的归档研究任务，或传入自选的证券代码。归档证券池必须在样本内首日开盘前可见。回测使用 `STOCK/MAIN` 和 `sh000300` 基准，首领任务时固定范围。 |
 | `AI_ANALYSIS` | `{resultJobId,symbol?,strategy?}` | 解读本人或公开系统结果。个股解读使用选股研究，可指定原批次包含的 `short`、`medium` 或 `long`。省略策略时仅在原批次明确单策略时沿用它，否则用综合视角。 |
 
 `RESEARCH` 结果直接给出 `universeCount`（研究池标的）、`verifiedCount`（通过资格核验）、`insufficientDataCount`（数据不足）和 `eligibleCount`（入选），`strategyCounts` 分别记录各策略的 `candidateCount` 与 `eligibleCount`。候选分页的 `total` 覆盖所选策略的全部结果，不随单页截断；`reasons` 区分「无合格候选」与「覆盖不足」。历史批次沿用归档的证券池和数据版本查询或重放。
 
-`RESEARCH` 和 `BACKTEST` 另接受单独的 `{replayJobId}`。原任务必须是可见的同类完成任务。Python 只用归档的研究池、参数、时刻、计算版本和原始修订 ID，重算后校验相同 `dataVersion`。原始数据到期、缺少证据、归档策略版本不支持时返回任务失败原因。新结果记录 `replayedFromJobId`。
+`RESEARCH` 与可重放的三段式 `BACKTEST` API 另接受单独的 `{replayJobId}`。原任务必须是可见的同类完成任务。Python 只用归档的研究池、参数、时刻、计算版本和原始修订 ID，重算后校验相同 `dataVersion`。原始数据到期、缺少证据、归档策略版本不支持时返回任务失败原因。新结果记录 `replayedFromJobId`。
 
 后台执行通过 MySQL 租约领取，失去租约的执行者无法提交结果，宕机后由新租约恢复。DeepSeek Key 设置在 Python 私有配置，模型输入是固定字段的已保存证据和缺口。返回证据编号必须出自相同请求，AI 失败不会影响原结果或候选排名。
 

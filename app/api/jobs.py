@@ -1,6 +1,5 @@
 """受保护的同步手动任务入口。"""
 
-import hmac
 import logging
 from datetime import datetime
 from typing import Any, Callable, Literal
@@ -11,9 +10,11 @@ import redis
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse
 
+from app.api.internal_auth import authorize_internal
 from app.core.config import Settings
 from app.runtime.mode import collection_mode
 from app.runtime.gates import collection_entry
+from app.runtime.redis_locks import release_owned_lock
 from app.runtime.resources import SourceResourceError
 from app.runtime.source_execution import SourceBusyError
 from app.runtime.workflows import run_calendar, run_market, run_monitor, run_etf
@@ -23,12 +24,6 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 Kind = Literal["calendar", "market", "monitor", "etf"]
 LOCK_PREFIX = "stock:jobs:v1:lock:"
 LOCK_SECONDS = 1440
-RELEASE_SCRIPT = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  return redis.call('del', KEYS[1])
-end
-return 0
-"""
 MESSAGES = {
     "refreshed": "交易日历刷新成功",
     "published": "采集发布成功",
@@ -70,20 +65,13 @@ def create_jobs_router(
 ) -> APIRouter:
     router = APIRouter(prefix="/internal/jobs/v1", tags=["内部手动任务"])
 
-    def authorize(token: str | None) -> None:
-        expected = settings.stock_monitor_internal_token.get_secret_value()
-        if not expected:
-            raise HTTPException(status_code=503, detail="内部接口令牌未配置")
-        if token is None or not hmac.compare_digest(token, expected):
-            raise HTTPException(status_code=401, detail="内部接口认证失败")
-
     @router.post("/{kind}/refresh", summary="同步执行手动任务")
     def refresh(
         kind: Kind,
         x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
         x_collection_mode: str | None = Header(default=None, alias="X-Collection-Mode"),
     ) -> JSONResponse:
-        authorize(x_internal_token)
+        authorize_internal(settings, x_internal_token)
         if kind != "calendar" and not settings.monitor_enabled:
             raise HTTPException(status_code=503, detail="监控业务已关闭")
         mode = collection_mode(x_collection_mode)
@@ -138,7 +126,7 @@ def create_jobs_router(
         finally:
             if acquired:
                 try:
-                    client.eval(RELEASE_SCRIPT, 1, lock_key, token)
+                    release_owned_lock(client, lock_key, token)
                 except Exception as exc:
                     LOGGER.warning("手动任务 %s 锁释放失败，异常 %s", kind, type(exc).__name__)
                     status_code, outcome, message = 503, "failed", "任务基础设施不可用"

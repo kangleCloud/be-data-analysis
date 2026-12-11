@@ -5,6 +5,8 @@ import re
 from collections import Counter
 from typing import Any
 
+from app.core.numbers import parse_finite_number
+
 
 class SourceDataError(ValueError):
     """源字段不完整或结果不可用。"""
@@ -39,16 +41,6 @@ def _require(rows: list[dict[str, Any]], *columns: str) -> None:
                               fields=missing, bad_rows=len(bad))
 
 
-def _number(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        value = float(str(raw).replace(",", "").strip().removesuffix("%"))
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) else None
-
-
 def _text(raw: Any) -> str | None:
     value = str(raw).strip() if raw is not None else ""
     return None if value.lower() in {"", "nan", "nat", "<na>", "none", "-"} else value
@@ -60,18 +52,18 @@ def _money(raw: Any, *, numeric_factor: float) -> float | None:
         value = raw.strip().replace(",", "")
         for suffix, factor in (("亿元", 1e8), ("亿", 1e8), ("万元", 1e4), ("万", 1e4), ("元", 1.0)):
             if value.endswith(suffix):
-                number = _number(value.removesuffix(suffix))
+                number = parse_finite_number(value.removesuffix(suffix))
                 amount = number * factor if number is not None else None
                 return amount if amount is not None and math.isfinite(amount) else None
         if value.endswith("%"):
             return None
-    number = _number(raw)
+    number = parse_finite_number(raw)
     amount = number * numeric_factor if number is not None else None
     return amount if amount is not None and math.isfinite(amount) else None
 
 
 def _count(raw: Any) -> int | None:
-    number = _number(raw)
+    number = parse_finite_number(raw)
     return int(number) if number is not None and number >= 0 and number.is_integer() else None
 
 
@@ -91,8 +83,8 @@ def normalize_sectors(frame: Any, sector_type: str) -> dict[str, Any]:
         outflow = _money(row["流出资金"], numeric_factor=1e8)
         net_amount = _money(row["净额"], numeric_factor=1e8)
         denominator = inflow + outflow if inflow is not None and outflow is not None else None
-        index_value = _number(row["行业指数"])
-        change = _number(row["行业-涨跌幅"])
+        index_value = parse_finite_number(row["行业指数"])
+        change = parse_finite_number(row["行业-涨跌幅"])
         if all(value is None for value in (index_value, change, inflow, outflow, net_amount)):
             continue
         code = _text(row.get("板块代码") or row.get("代码"))
@@ -112,8 +104,8 @@ def normalize_sectors(frame: Any, sector_type: str) -> dict[str, Any]:
             ),
             "companyCount": _count(row.get("公司家数")),
             "leader": _text(row.get("领涨股")),
-            "leaderChangePct": _number(row.get("领涨股-涨跌幅")),
-            "leaderPrice": _number(row.get("当前价")),
+            "leaderChangePct": parse_finite_number(row.get("领涨股-涨跌幅")),
+            "leaderPrice": parse_finite_number(row.get("当前价")),
         })
     if not items:
         raise SourceDataError("无有效同花顺板块资金流数据")
@@ -142,7 +134,7 @@ def normalize_individual_aggregate(frame: Any, collected_at: str) -> dict[str, A
         name = _text(row["股票简称"])
         if code is None or not re.fullmatch(r"\d{6}", code) or name is None:
             continue
-        change = _number(row["涨跌幅"])
+        change = parse_finite_number(row["涨跌幅"])
         inflow = _money(row["流入资金"], numeric_factor=1.0)
         outflow = _money(row["流出资金"], numeric_factor=1.0)
         missing = tuple(field for field, value in zip(
@@ -208,17 +200,17 @@ def normalize_core_indices(frame: Any, collected_at: str) -> dict[str, Any]:
         code = (_text(row["代码"]) or "").lower()
         if code not in CORE_INDICES:
             continue
-        price = _number(row["最新价"])
+        price = parse_finite_number(row["最新价"])
         if price is None or price <= 0:
             raise SourceDataError("核心指数缺少有效点位", reason="INVALID_VALUES",
                                   fields=("最新价",), code=code[2:], bad_rows=1)
         item = {
             "code": code, "name": CORE_INDICES[code], "price": price,
-            "change": _number(row["涨跌额"]),
-            "changePercent": _number(row["涨跌幅"]),
-            "previousClose": _number(row["昨收"]), "open": _number(row["今开"]),
-            "high": _number(row["最高"]), "low": _number(row["最低"]),
-            "volume": _number(row["成交量"]), "amount": _number(row["成交额"]),
+            "change": parse_finite_number(row["涨跌额"]),
+            "changePercent": parse_finite_number(row["涨跌幅"]),
+            "previousClose": parse_finite_number(row["昨收"]), "open": parse_finite_number(row["今开"]),
+            "high": parse_finite_number(row["最高"]), "low": parse_finite_number(row["最低"]),
+            "volume": parse_finite_number(row["成交量"]), "amount": parse_finite_number(row["成交额"]),
             "sourceTime": None, "collectedAt": collected_at,
             "series": [{"collectedAt": collected_at, "price": price}],
         }

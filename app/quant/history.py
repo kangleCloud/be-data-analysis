@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from math import isfinite
 import re
 from typing import Any
@@ -26,6 +26,11 @@ class StockDay:
 
 class MissingDailyBars(ValueError):
     """响应中没有请求区间内的日线。"""
+
+
+def round_price_to_cent(value: float) -> float:
+    """按十进制半进位将价格取到分。"""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def date_text(value: Any) -> str:

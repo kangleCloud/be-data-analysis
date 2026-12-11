@@ -11,10 +11,10 @@ from pymysql.err import MySQLError
 from app.providers.akshare_fundamentals import AkShareFundamentalProvider
 from app.quant.fundamental_check import check_announcements, check_financials
 from app.quant.fundamental_data import normalize_financials, normalize_notices, recent_periods
-from app.quant.fundamental_store import FundamentalStore
+from app.quant.repository.fundamentals import FundamentalStore
 from app.quant.history import SHANGHAI
 from app.quant.observability import log_job
-from app.quant.store import LeaseLostError
+from app.quant.lease import LeaseLostError
 from app.runtime.source_execution import SourceBusyError, SourceCallError, SourceControlError, SourceCoolingError, quant_job_id, source_batch
 
 

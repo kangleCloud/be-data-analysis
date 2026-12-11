@@ -151,7 +151,7 @@ SOURCES: tuple[dict[str, Any], ...] = (
     {
         "id": "calendar-sina", "uses": ["交易日历缓存", "量化交易日历持久化"],
         "function": "calendar_trade_date_hist_sina", "parameters": {},
-        "provider": "app.calendar.service.AkShareCalendarSource.dates",
+        "provider": "app.providers.akshare_calendar.AkShareCalendarSource.dates",
         "endpoints": [{"method": "GET", "scheme": "https", "domain": "finance.sina.com.cn",
                        "path": "/realstock/company/klc_td_sh.txt"}],
         "authorization": PUBLIC_AUTH,
