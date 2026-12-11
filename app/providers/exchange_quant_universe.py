@@ -26,7 +26,7 @@ def _get(url: str, params: dict, referer: str) -> requests.Response:
     return response
 
 
-def _sse_query(sql: str, params: dict, trade_date: str) -> list:
+def _sse_query(sql: str, params: dict, trade_date: str, *, historical: bool = False) -> list:
     rows = []
     page, expected = 1, None
     while True:
@@ -35,7 +35,7 @@ def _sse_query(sql: str, params: dict, trade_date: str) -> list:
                   "pageHelp.endPage": page, "pageHelp.cacheSize": 1}
         response = _get(SSE_QUERY + "/commonSoaQuery.do", {"sqlId": sql, **params, **paging}, SSE_REFERER)
         server_day = parsedate_to_datetime(response.headers["Date"]).astimezone(ZoneInfo("Asia/Shanghai")).date()
-        if server_day.isoformat() != trade_date:
+        if (server_day.isoformat() <= trade_date if historical else server_day.isoformat() != trade_date):
             raise ValueError("上交所快照的服务器日期不可核验")
         reply = response.json()
         if (not isinstance(reply, dict) or reply.get("sqlId") != sql or reply.get("actionErrors")
@@ -100,10 +100,11 @@ def exchange_quant_szse_risk(trade_date: str) -> dict:
     return result
 
 
-def exchange_quant_sse_halts(trade_date: str) -> list:
+def exchange_quant_sse_halts(trade_date: str, *, historical: bool = False) -> list:
     """获取日期区间与研究日相交的沪市股票停复牌记录。"""
     day = trade_date.replace("-", "")
-    return _sse_query("GW_PL_JYTS_TFPXX", {"startStopDate": day, "endStopDate": day}, trade_date)
+    return _sse_query("GW_PL_JYTS_TFPXX", {"startStopDate": day, "endStopDate": day}, trade_date,
+                      historical=historical)
 
 
 def exchange_quant_szse_halts(trade_date: str) -> list:
@@ -167,6 +168,10 @@ class ExchangeQuantUniverseProvider:
         if market == "SH":
             return self._fetch("exchange_quant_sse_halts", market, {"trade_date": trade_date})
         return self._fetch("exchange_quant_szse_halts", market, {"trade_date": trade_date})
+
+    def historical_halts(self, trade_date: str) -> list:
+        """查询上交所明确带生效区间的历史停复牌台账。"""
+        return self._fetch("exchange_quant_sse_halts", "SH", {"trade_date": trade_date, "historical": True})
 
     def close(self, symbol: str) -> dict:
         """取得单标的的官方收盘成交证据。"""

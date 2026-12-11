@@ -7,10 +7,9 @@ from math import isfinite
 from typing import Any, Callable
 
 from app.quant.history import SHANGHAI, date_text, validate_symbol
-from app.quant.lease import LeaseLostError
 from app.quant.nightly_retry import EmptyReferenceData, FAILURE_MESSAGES, can_retry, issue_ready, source_issue
 from app.quant.pool import Instrument
-from app.runtime.source_execution import SourceBusyError, SourceControlError, quant_job_id
+from app.runtime.source_execution import quant_job_id
 
 LOGGER = logging.getLogger(__name__)
 STOCK_GROUP = "MAIN"
@@ -180,6 +179,11 @@ def _sse_suspended(rows: list, trade_date: str) -> dict[str, tuple[bool | None, 
     return result
 
 
+def sse_full_day_halts(rows: list, trade_date: str) -> set[str]:
+    """仅采用停复牌台账明确覆盖该日全天的证券。"""
+    return {symbol for symbol, state in _sse_suspended(rows, trade_date).items() if state == (True, True)}
+
+
 def _status(instrument: Instrument, *, listed: bool, st: bool, suspended: bool,
             full_day: bool | None = None) -> dict:
     result = {"listed": listed, "st": st, "suspended": suspended,
@@ -202,23 +206,6 @@ class DailyUniverse:
     def __init__(self, provider: Any, *, clock: Callable[[], datetime] | None = None) -> None:
         self.provider = provider
         self.clock = clock or (lambda: datetime.now(SHANGHAI))
-
-    def _fetch(self, action, issue, issues):
-        try:
-            return action()
-        except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
-            if isinstance(error, (LeaseLostError, SourceControlError)) and not isinstance(error, SourceBusyError):
-                raise
-            LOGGER.warning("量化参考资料不可用 item=%s type=%s", issue, type(error).__name__)
-            issues.append(issue)
-            return None
-
-    def confirm_traded(self, snapshot: UniverseSnapshot, instrument: Instrument, raw_bar: dict) -> dict | None:
-        """在日线有成交时复核深交所明确发生的当日 15:00 成交。"""
-        if not self.can_confirm_traded(snapshot, instrument, raw_bar):
-            return None
-        evidence = self._fetch(lambda: self.provider.close(instrument.symbol), "深交所收盘成交待核验", [])
-        return self.verified_close(snapshot, instrument, evidence, self.clock())
 
     def can_confirm_traded(self, snapshot: UniverseSnapshot, instrument: Instrument, raw_bar: dict) -> bool:
         """只在研究日对有日线成交证据的待核验证券查询收盘成交。"""

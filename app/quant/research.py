@@ -1,5 +1,6 @@
 """从已落库时点证据计算隔夜候选与三段日频回测。"""
 
+from collections import defaultdict
 from contextlib import closing
 from copy import copy
 from dataclasses import asdict, dataclass, field
@@ -24,7 +25,7 @@ from app.quant.nightly_retry import (
 from app.quant.security_names import snapshot_security_names
 from app.quant.store import PinnedSeries, digest, three_year_boundary, universe_key
 from app.quant.strategy import ResearchStrategy
-from app.quant.universe import STOCK_BENCHMARK, UniverseSnapshot
+from app.quant.universe import STOCK_BENCHMARK, STOCK_GROUP, UniverseSnapshot, sse_full_day_halts
 from app.runtime.source_execution import SourceBusyError, SourceControlError, check_source_attempt, completed, quant_job_id, source_batch
 
 LOGGER = logging.getLogger(__name__)
@@ -40,6 +41,8 @@ BACKFILL_SINA_WORKERS = 2
 TENCENT_BATCH = 10
 TENCENT_WORKERS = 2
 SZSE_WORKERS = 2
+SSE_WORKERS = 2
+SSE_HALT_SOURCE = "https://www.sse.com.cn/disclosure/dealinstruc/suspension/stock/"
 SOURCE_ERRORS = (ValueError, TypeError, KeyError, RuntimeError, OSError)
 
 
@@ -509,6 +512,62 @@ class QuantResearch:
             "coverage": coverage, "evidence": _evidence_batches(refs),
         }
 
+    def _historical_halt_exemptions(self, job, price_gaps, cache):
+        """在日线请求前，只核查沪市历史价格缺口。"""
+        universe = self.daily_universe
+        if not price_gaps or universe is None:
+            return {}
+        today = datetime.now(SHANGHAI).date().isoformat()
+        by_day = defaultdict(set)
+        for (asset, symbol), missing in price_gaps.items():
+            if asset == "STOCK" and symbol.startswith("6"):
+                for day in missing:
+                    if day < today:
+                        by_day[day].add(symbol)
+        if not by_day:
+            return {}
+        actions = [(day, lambda provider, day=day: sse_full_day_halts(provider.historical_halts(day), day))
+                   for day in sorted(by_day) if day not in cache]
+        for day, outcome, error in self._source_results(universe.provider, "sse", actions, SSE_WORKERS):
+            if error is not None:
+                if isinstance(error, SourceControlError) and not isinstance(error, SourceBusyError):
+                    raise error
+                LOGGER.warning("历史停牌核验不可用 jobId=%s day=%s type=%s", quant_job_id.get(), day, type(error).__name__)
+            cache[day] = outcome
+
+        confirmed = defaultdict(dict)
+        for day, symbols in by_day.items():
+            outcome = cache.get(day)
+            if outcome is None:
+                continue
+            halts, observed = outcome
+            candidates = sorted(symbols & halts)
+            if not candidates:
+                continue
+            historical = self.universe_revision("STOCK", STOCK_GROUP, day, observed)
+            snapshot = _restore_snapshot(historical) if historical else None
+            evidence = self.store.same_day_collection_evidence(candidates, day)
+            for symbol in candidates:
+                if ("DAILY", symbol) in evidence:
+                    continue
+                instrument = Instrument("STOCK", symbol, STOCK_GROUP, STOCK_BENCHMARK)
+                revision = evidence.get(("STATUS", symbol))
+                proof = revision.body if revision else {}
+                conflict = None
+                if snapshot is not None:
+                    proof, _, conflict = _qualification(instrument, snapshot, proof)
+                if (conflict or proof.get("listed") is not True or type(proof.get("st")) is not bool
+                        or proof.get("group") != STOCK_GROUP or proof.get("benchmark") != STOCK_BENCHMARK
+                        or proof.get("suspended") is False or proof.get("fullDaySuspended") is False):
+                    continue
+                status = {"listed": True, "st": proof["st"], "suspended": True, "fullDaySuspended": True,
+                          "group": STOCK_GROUP, "benchmark": STOCK_BENCHMARK}
+                ref = self.store.save_verified_full_day_halt(job, symbol, day, status, SSE_HALT_SOURCE,
+                                                             "exchange_quant_sse_halts", observed)
+                if ref is not None:
+                    confirmed[("STOCK", symbol)][day] = ref
+        return confirmed
+
     def _collect_daily_phases(self, job, instruments, snapshot, listings, dates, start, end,
                               complete, recheck, nightly):
         sina_workers = SINA_WORKERS if nightly or recheck else BACKFILL_SINA_WORKERS
@@ -522,24 +581,41 @@ class QuantResearch:
                    if i not in checkpoints or checkpoints[i].get("pendingFactors")]
         # 指数基准先采，参与排名的股票后采，两类均完成新浪阶段后才进入腾讯。
         indexed.sort(key=lambda value: value[1].asset_type != "INDEX")
+        halt_cache = {}
         for number, batch in enumerate(self._waves(indexed, BACKFILL_BATCH), 1):
             batch_started = monotonic()
             check_source_attempt()
             pairs = [(item.asset_type, item.symbol) for _, item in batch]
+            price_gaps, halt_refs = {}, {}
+            halt_options = {"price_gaps": price_gaps, "halt_refs": halt_refs} if not recheck and self.daily_universe else {}
             plans = self.store.collection_days(pairs, dates, listing_dates=listings,
-                amount_days=dates[-20:] if nightly else dates, recheck=recheck) if dates else {}
+                amount_days=dates[-20:] if nightly else dates, recheck=recheck, **halt_options) if dates else {}
             stock_symbols = [item.symbol for _, item in batch if item.asset_type == "STOCK"]
             status_day = snapshot.trade_date if snapshot else dates[-1] if dates else end
             evidence = self.store.same_day_collection_evidence(stock_symbols, status_day) if stock_symbols else {}
+            qualifications = {}
+            for _, instrument in batch:
+                key = instrument.asset_type, instrument.symbol
+                archived = evidence.get(("STATUS", instrument.symbol))
+                observed = archived.body if archived else {}
+                qualification = _qualification(instrument, snapshot, observed) if snapshot else (observed, None, None)
+                qualifications[key] = qualification
+                proof, risk, conflict = qualification
+                if conflict or (nightly and (risk or proof.get("fullDaySuspended") is True)):
+                    price_gaps.pop(key, None)
+            historical_halts = self._historical_halt_exemptions(job, price_gaps, halt_cache)
             ready, work = {}, []
             for index, instrument in batch:
                 key = instrument.asset_type, instrument.symbol
                 first = max(start, listings.get(key, start))
                 expected, needed, excluded = plans.get(key, ([], [], {}))
-                reference_ids = []
-                archived_status = evidence.get(("STATUS", instrument.symbol))
-                observed = archived_status.body if archived_status else {}
-                proof, risk, conflict = _qualification(instrument, snapshot, observed) if snapshot else (observed, None, None)
+                confirmed = historical_halts.get(key, {})
+                reference_ids = [*halt_refs.get(key, ()), *confirmed.values()]
+                if confirmed:
+                    expected = [day for day in expected if day not in confirmed]
+                    needed = [day for day in needed if day not in confirmed]
+                    excluded.update(dict.fromkeys(confirmed, "SUSPENDED"))
+                proof, risk, conflict = qualifications[key]
                 if key in listings and status_day < listings[key] and proof.get("listed") is True:
                     conflict = "证券状态与已核验上市日期冲突，待核验"
                 if snapshot and proof.get("fullDaySuspended") is True and not conflict:
@@ -548,10 +624,13 @@ class QuantResearch:
                     needed = [day for day in needed if day != halt]
                     if start <= halt <= end:
                         excluded[halt] = "SUSPENDED"
-                        reference_ids = self.store.save_series("STATUS", instrument.asset_type, instrument.symbol,
-                            {halt: proof}, "exchange-reference", "after-close-universe", snapshot.observed_at, job=job)
+                        reference_ids.extend(self.store.save_series("STATUS", instrument.asset_type, instrument.symbol,
+                            {halt: proof}, "exchange-reference", "after-close-universe", snapshot.observed_at, job=job))
                 row = _coverage(instrument, "AVAILABLE", reason=None, rowCount=0, remainingGapCount=0,
                                 expectedTradingDays=len(expected), exemptTradingDays=len(set(dates) & excluded.keys()))
+                halt_days = [day for day in dates if excluded.get(day) == "SUSPENDED"]
+                if halt_days:
+                    row["haltExemptDates"] = halt_days
                 if conflict:
                     row.update(status="LIMITED", reason=conflict)
                 elif first > end:
@@ -568,7 +647,8 @@ class QuantResearch:
                     ready[index] = {"coverage": row, "refs": reference_ids}
                 else:
                     if not needed:
-                        row.update(reason=row["reason"] or "已有日线覆盖，已保留",
+                        reason = "已核验全天停牌免采，其余日线已覆盖" if halt_days else "已有日线覆盖，已保留"
+                        row.update(reason=row["reason"] or reason,
                                    startDate=expected[0], endDate=expected[-1])
                     item = _DailyWork(index, instrument, row, missing=needed, refs=tuple(reference_ids),
                                       stock_expected=needed)
@@ -1135,7 +1215,7 @@ class QuantResearch:
                     entry, line, lineage = self._lifecycle_factor_input(
                         item, dates, benchmarks[item.benchmark], snapshot, data, strategy)
                 else:
-                    entry, line, lineage = self._factor_input(item, dates, cutoff, benchmarks[item.benchmark], snapshot, data)
+                    entry, line, lineage = self._factor_input(item, dates, benchmarks[item.benchmark], data)
                 entries.append(entry)
                 coverage.append(line)
                 ids.extend(ref["revisionId"] for ref in lineage)
@@ -1263,7 +1343,7 @@ class QuantResearch:
         used_statuses = [*historical, *(row for row in statuses if row.trade_date == last)]
         return entry, coverage, _reference([*raw, *used_statuses, *adjustments])
 
-    def _factor_input(self, item, dates, cutoff, benchmark, snapshot, batch):
+    def _factor_input(self, item, dates, benchmark, batch):
         last = dates[-1]
         raw = batch.get(("DAILY", item.symbol), ())
         status = batch.get(("STATUS", item.symbol), ())
@@ -1277,18 +1357,15 @@ class QuantResearch:
         if item.asset_type == "STOCK" or factors_data:
             bars = adjusted_rows(bars, [value.body for value in factors_data], "qfq")
             verified_price = verified_price and bool(bars) and bars[-1]["time"] == last
-        key = item.asset_type, item.symbol
-        observed = snapshot.statuses.get(key) if snapshot is not None else None
-        proven = observed if observed is not None else status[-1].body if status else {}
+        proven = status[-1].body if status else {}
         eligible = (proven.get("listed") is True and proven.get("st") is False and proven.get("suspended") is False
                     and proven.get("group") == item.group and proven.get("benchmark") == item.benchmark)
         gaps = []
         excluded = (proven.get("listed") is False or proven.get("st") is True
                     or proven.get("suspended") is True)
         if not eligible:
-            specific = snapshot.reasons.get(key) if snapshot is not None else None
-            gaps.append(specific or ("该证券不符合当日上市、风险警示或停牌参评条件" if excluded
-                                    else "缺少该日已核验且可参评的证券状态、可比组或基准"))
+            gaps.append("该证券不符合当日上市、风险警示或停牌参评条件" if excluded
+                        else "缺少该日已核验且可参评的证券状态、可比组或基准")
         if [row["time"] for row in bars] != dates:
             gaps.append("连续日线、复权锚点或预热数据不齐")
         if calendar_mismatch:
