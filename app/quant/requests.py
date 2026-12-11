@@ -101,7 +101,10 @@ def parameters_for(kind: str, parameters: Any, now: datetime | None = None) -> d
     if kind not in KINDS or not isinstance(parameters, dict):
         raise ValueError("量化任务类型或参数无效")
     if kind == "TAIL_RESEARCH" and "replayJobId" not in parameters:
-        raise ValueError("隔夜联合研究随系统短期研究发布，手动申请仅支持归档重放")
+        for key in ("recomputeJobId", "repairJobId"):
+            if set(parameters) == {key}:
+                return {key: uuid_text(parameters[key])}
+        raise ValueError("隔夜联合研究手动申请须指定归档重放、重算或补采编号")
     if kind in ("RESEARCH", "BACKTEST", "TAIL_RESEARCH") and "replayJobId" in parameters:
         if set(parameters) != {"replayJobId"}:
             raise ValueError("重放申请不能同时提供新的量化参数")

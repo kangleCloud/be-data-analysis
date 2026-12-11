@@ -16,6 +16,8 @@ from app.quant.fundamental_store import FundamentalStore
 from app.quant.fundamental_worker import FundamentalWorker
 from app.quant.research import QuantResearch
 from app.quant.store import MySQLStore
+from app.quant.tail_research import TailResearch
+from app.quant.tail_worker import ScheduledTailWorker
 from app.quant.universe import DailyUniverse
 from app.quant.worker import QuantWorker
 from app.runtime.source_execution import SourceExecutor
@@ -57,6 +59,14 @@ async def quant_lifecycle(settings: Settings, store: MySQLStore | None):
             executor.parent_cancel = calendar_executor.parent_cancel = worker.stopped
             cleanup.callback(_stop, "quant-worker", worker.stop)
             worker.start()
+
+            tail_executor = SourceExecutor(source_url, timeout, client=client, business="quant")
+            cleanup.callback(_stop, "quant-tail-source", tail_executor.stop)
+            tail_provider = AkShareQuantProvider(timeout, executor=tail_executor)
+            tail = ScheduledTailWorker(worker_store, TailResearch(worker_store, tail_provider), client)
+            tail_executor.parent_cancel = tail.stopped
+            cleanup.callback(_stop, "quant-tail-worker", tail.stop)
+            tail.start()
 
             fundamental_executor = SourceExecutor(source_url, timeout, client=client,
                                                   lane="fundamentals", business="quant")

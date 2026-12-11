@@ -68,14 +68,18 @@ class AkShareQuantProvider:
         self.executor = executor or SourceExecutor.configured(timeout_seconds, lane="reference", business="quant")
         self.calendar_source = calendar_source
 
-    def _call(self, function: str, params: dict, domains: tuple[str, ...], *, budget: int | None = None):
+    def _budget(self, budget: float | None) -> float:
+        return self.timeout_seconds + 17 if budget is None else budget
+
+    def _call(self, function: str, params: dict, domains: tuple[str, ...], *, budget: float | None = None):
         frame = self.executor.call(SourceCall(
-            function, "sina", params, budget or (self.timeout_seconds + 17),
+            function, "sina", params, self._budget(budget),
             domains, COOLDOWN_KEYS, "none",
         ))
         return function, frame.to_dict("records") if hasattr(frame, "to_dict") else frame
 
-    def history(self, asset_type: str, symbol: str, start: str, end: str) -> tuple[str, Any]:
+    def history(self, asset_type: str, symbol: str, start: str, end: str,
+                *, budget: float | None = None) -> tuple[str, Any]:
         """按起止日期获取不复权日线，复权因子单独读取。"""
         start, end = date_text(start), date_text(end)
         if start > end:
@@ -87,7 +91,7 @@ class AkShareQuantProvider:
             params.update(period="daily", start_date=start.replace("-", ""), end_date=end.replace("-", ""),
                           adjust="")
         domains = HISTORY_DOMAINS + ("stock.finance.sina.com.cn",) if asset_type == "STOCK" else HISTORY_DOMAINS
-        return self._call(function, params, domains)
+        return self._call(function, params, domains, budget=budget)
 
     def adjustment(self, symbol: str, basis: str) -> tuple[str, Any]:
         """独立读取股票复权因子，不请求或保存另一份价格序列。"""
@@ -103,29 +107,30 @@ class AkShareQuantProvider:
             TENCENT_FUNCTION, "tencent", params, self.timeout_seconds + 17, (TENCENT_DOMAIN,),
         ))
 
-    def minute(self, asset_type: str, symbol: str, period: int) -> tuple[str, Any]:
+    def minute(self, asset_type: str, symbol: str, period: int,
+               *, budget: float | None = None) -> tuple[str, Any]:
         """读取新浪实际提供的有限分钟窗口。"""
         return self._call("stock_zh_a_hist_min_sina",
                           {"symbol": sina_symbol(asset_type, symbol), "period": str(period), "adjust": ""},
-                          ("quotes.sina.cn",))
+                          ("quotes.sina.cn",), budget=budget)
 
-    def _industry(self, function: str, params: dict) -> tuple[str, list[dict]]:
-        frame = self.executor.call(SourceCall(function, "sw", params, self.timeout_seconds + 17,
+    def _industry(self, function: str, params: dict, *, budget: float | None = None) -> tuple[str, list[dict]]:
+        frame = self.executor.call(SourceCall(function, "sw", params, self._budget(budget),
                                               (SW_DOMAIN,)))
         return function, frame.to_dict("records") if hasattr(frame, "to_dict") else frame
 
-    def industry_daily(self, start: str, end: str) -> tuple[str, list[dict]]:
+    def industry_daily(self, start: str, end: str, *, budget: float | None = None) -> tuple[str, list[dict]]:
         """读取指定交易日期间的申万一级行业日报。"""
         return self._industry("index_analysis_daily_sw", {"symbol": "一级行业",
-            "start_date": start.replace("-", ""), "end_date": end.replace("-", "")})
+            "start_date": start.replace("-", ""), "end_date": end.replace("-", "")}, budget=budget)
 
-    def industry_members(self, code: str) -> tuple[str, list[dict]]:
+    def industry_members(self, code: str, *, budget: float | None = None) -> tuple[str, list[dict]]:
         """读取当期申万一级行业成分。"""
-        return self._industry("index_component_sw", {"symbol": code})
+        return self._industry("index_component_sw", {"symbol": code}, budget=budget)
 
-    def industry_minute(self, code: str) -> tuple[str, list[dict]]:
+    def industry_minute(self, code: str, *, budget: float | None = None) -> tuple[str, list[dict]]:
         """读取申万行业当日分时。"""
-        return self._industry("index_min_sw", {"symbol": code})
+        return self._industry("index_min_sw", {"symbol": code}, budget=budget)
 
     def trades(self, asset_type: str, symbol: str, trade_date: str) -> tuple[str, Any]:
         """读取指定交易日大单成交，核对每条记录的带市场代码。"""

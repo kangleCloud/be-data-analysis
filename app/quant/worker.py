@@ -19,9 +19,10 @@ from app.quant.observability import log_job
 from app.quant.overnight import simulate_overnight
 from app.quant.pool import Instrument
 from app.quant.requests import OVERNIGHT_DAILY, parameters_for
-from app.quant.research import COVERAGE_VERSION, QuantResearch, supports_replay
+from app.quant.research import COVERAGE_VERSION, QuantResearch, _evidence_batches, supports_replay
 from app.quant.store import LeaseLostError, MarketDataDeadlockError, three_year_boundary
 from app.quant.tail_research import TailResearch
+from app.quant.tail_signals import STRATEGY_VERSION
 from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, quant_job_id, source_attempt_check
 
 LOGGER = logging.getLogger(__name__)
@@ -264,15 +265,18 @@ class QuantWorker:
             else:
                 frozen = self._freeze_input(job)
                 quality, result, rows = self._compute(self.research, kind, frozen)
-                if kind == "RESEARCH" and job["owner_id"] == SYSTEM and quality != "UNAVAILABLE":
-                    followup = (SYSTEM, system_id("tail-research", job["job_id"]), "TAIL_RESEARCH",
-                                {"sourceJobId": job["job_id"], "asOf": result["asOf"]})
         elif kind == "TAIL_RESEARCH":
             replay = parameters.get("replayJobId")
-            if replay is None:
-                quality, result, rows = TailResearch(self.store, self.research.provider).run(job)
-            else:
+            recompute = parameters.get("recomputeJobId")
+            repair = parameters.get("repairJobId")
+            if replay is not None:
                 quality, result, rows = self._replay_tail(job, replay)
+            elif recompute is not None:
+                quality, result, rows = self._recompute_tail(job, recompute)
+            elif repair is not None:
+                quality, result, rows = self._repair_tail(job, repair)
+            else:
+                quality, result, rows = TailResearch(self.store, self.research.provider).run(job)
         else:
             owner = job["owner_id"]
             source = self.store.get(owner, parameters["resultJobId"])
@@ -359,8 +363,8 @@ class QuantWorker:
         replayed["replayedFromJobId"] = old_id
         return quality, replayed, rows
 
-    def _replay_tail(self, job: dict, old_id: str) -> tuple[str, dict, dict]:
-        """用原始证据重放联合排名，保留最初发布时点供次日比较。"""
+    def _prior_tail(self, job: dict, old_id: str) -> tuple[dict, dict, list[dict]]:
+        """只读取申请者可见的完成批次及其冻结证据。"""
         owner = job["owner_id"]
         prior = self.store.get(owner, old_id)
         if prior is None or prior["status"] != "SUCCEEDED" or prior["kind"] != "TAIL_RESEARCH":
@@ -370,9 +374,68 @@ class QuantWorker:
         if not frozen or parent is None or (parent.get("result") or {}).get("dataVersion") != frozen["sourceDataVersion"]:
             raise ValueError("原短期研究证据不可核验")
         short = self.store.overnight_candidates(owner, frozen["sourceJobId"])
+        return prior, frozen, short
+
+    def _replay_tail(self, job: dict, old_id: str) -> tuple[str, dict, dict]:
+        """用原始证据重放联合排名，保留最初发布时点供次日比较。"""
+        prior, frozen, short = self._prior_tail(job, old_id)
         quality, result, rows = TailResearch(self.store, None).compute(frozen, short)
         if result["dataVersion"] != prior["result"]["dataVersion"]:
             raise ValueError("归档证据无法按原数据版本重放")
         self.store.freeze_run_input(job, frozen)
         result.update(replayedFromJobId=old_id, signalAt=prior["result"]["signalAt"])
+        return quality, result, rows
+
+    def _recompute_tail(self, job: dict, old_id: str) -> tuple[str, dict, dict]:
+        """对原批次证据应用当前规则，另行归档实际发布时间。"""
+        _, original, short = self._prior_tail(job, old_id)
+        frozen = {**original, "strategyVersion": STRATEGY_VERSION}
+        quality, result, rows = TailResearch(self.store, None).compute(frozen, short)
+        self.store.freeze_run_input(job, frozen)
+        result["recomputedFromJobId"] = old_id
+        return quality, result, rows
+
+    def _repair_tail(self, job: dict, old_id: str) -> tuple[str, dict, dict]:
+        """依据允许访问的原归档补缺，原发布证据和时间保持不变。"""
+        owner, day = job["owner_id"], job["parameters"]["asOf"]
+        prior = self.store.get(owner, old_id)
+        if (prior is None or prior["status"] != "SUCCEEDED" or prior["kind"] != "TAIL_RESEARCH"
+                or prior["quality"] not in ("LIMITED", "UNAVAILABLE")):
+            raise ValueError("指定隔夜联合研究不存在或没有可补采缺口")
+        saved = prior.get("result") or {}
+        if not saved.get("scheduledPublishAt"):
+            raise ValueError("指定归档不是定时发布批次")
+        if saved.get("asOf") != day:
+            raise ValueError("原隔夜联合研究与当前补采日期不一致")
+        original = self.store.run_input(owner, old_id)
+        if parent_id := saved.get("sourceJobId"):
+            parent = self.store.get(owner, parent_id)
+            if parent is None or parent.get("status") != "SUCCEEDED" or parent.get("kind") != "RESEARCH":
+                raise ValueError("原短期研究证据不可核验")
+            if original and (parent.get("result") or {}).get("dataVersion") != original["sourceDataVersion"]:
+                raise ValueError("原短期研究数据版本不可核验")
+        else:
+            parent = self.store.scheduled_research_parent(system_id("research-auto", day), day, datetime.now(SHANGHAI))
+        if parent is None:
+            coverage, page = [], 1
+            while True:
+                batch = self.store.rows(owner, old_id, "coverage", page, 100)
+                coverage.extend(batch["list"])
+                if not batch["list"] or len(coverage) >= batch["total"]:
+                    break
+                page += 1
+            quality = "UNAVAILABLE"
+            result = {"asOf": day, "strategyVersion": saved.get("strategyVersion") or STRATEGY_VERSION,
+                      "marketStatus": "UNVERIFIED", "selectedCount": 0,
+                      "reasons": ["同日短期研究仍未完成或不可用"], "progress": saved.get("progress", {})}
+            rows = {"coverage": coverage, "evidence": _evidence_batches(self.store.evidence_ids(owner, old_id))}
+        else:
+            quality, result, rows = TailResearch(self.store, self.research.provider).repair(job, prior, original, parent)
+        result["repairedFromJobId"] = old_id
+        result["phase"] = "PUBLISHED"
+        if result.get("evidenceCutoff") is not None:
+            result.setdefault("repairEvidenceCutoff", result["evidenceCutoff"])
+        for field in ("scheduledPublishAt", "evidenceCutoff"):
+            if field in saved:
+                result[field] = saved[field]
         return quality, result, rows

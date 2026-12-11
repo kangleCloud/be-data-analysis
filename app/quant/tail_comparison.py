@@ -65,6 +65,8 @@ def comparison_rows(store: MySQLStore, owner: str, job: dict, now: datetime) -> 
     if job["status"] != "SUCCEEDED":
         status = "UNAVAILABLE" if job["status"] == "FAILED" else "PENDING"
         return [{**row, "status": status, "reason": "联合研究未形成完整归档"} for row in blocked]
+    if not result.get("sourceJobId") and job.get("quality") == "UNAVAILABLE":
+        return [{**row, "reason": "证据截止时尚无可用的同日短期研究"} for row in blocked]
     day = result["asOf"]
     calendar = store.calendar_span(day, now)
     dates = calendar.body["tradeDates"] if calendar else ()
