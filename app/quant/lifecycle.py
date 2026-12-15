@@ -60,7 +60,7 @@ async def quant_lifecycle(settings: Settings, store: MySQLStore | None):
             cleanup.callback(_stop, "quant-worker", worker.stop)
             worker.start()
 
-            tail_executor = SourceExecutor(source_url, timeout, client=client, business="quant")
+            tail_executor = SourceExecutor(source_url, timeout, client=client, lane="quant-tail", business="quant")
             cleanup.callback(_stop, "quant-tail-source", tail_executor.stop)
             tail_provider = AkShareQuantProvider(timeout, executor=tail_executor)
             tail = ScheduledTailWorker(worker_store, TailResearch(worker_store, tail_provider), client)
