@@ -11,15 +11,19 @@ from redis.exceptions import RedisError
 from app.calendar.service import CalendarService
 from app.quant.history import SHANGHAI
 from app.quant.lease import CollectionLease, LeaseLostError
+from app.quant.nightly_retry import REFERENCE_RETRY_SECONDS, can_retry
+from app.quant.tail_research import REPORT_HISTORY_CHECK
 from app.quant.tail_signals import STRATEGY_VERSION
 from app.quant.worker import QUEUE_POLL_SECONDS, SYSTEM, system_id
-from app.runtime.source_execution import CLEANUP_SECONDS, SourceControlError, quant_job_id, source_attempt_check, source_batch
+from app.runtime.source_execution import (
+    CLEANUP_SECONDS, SourceBusyError, SourceControlError, quant_job_id, source_attempt_check, source_batch,
+)
 
 LOGGER = logging.getLogger(__name__)
 INDUSTRY_TIMES = (time(15), time(17, 30), time(18), time(19), time(20, 30))
 EVIDENCE_TIME, PUBLISH_TIME = time(20, 59), time(21)
 PROGRESS_KEYS = ("industryReady", "industryTotal", "stockReady", "stockTotal")
-RETRY_KEYS = ("industryRetryAt", "stockRetryAt")
+RETRY_KEYS = ("industryRetryAt", "stockRetryAt", "reportRetryAt")
 
 
 def _timing(day: str) -> tuple[list[datetime], datetime, datetime]:
@@ -125,6 +129,13 @@ class ScheduledTailWorker:
                 attempt = source_attempt_check.set(lease.check)
                 try:
                     self._step(job)
+                except SourceBusyError:
+                    # 入口忙时保留上次已完成的时点，归还租约后再处理未完成阶段。
+                    state = self.store.tail_state(job["job_id"])
+                    _, cutoff, publish = _timing(job["parameters"]["asOf"])
+                    wake = min(cutoff, self.clock() + timedelta(seconds=REFERENCE_RETRY_SECONDS[0]))
+                    phase = "STOCK_MINUTES" if state.get("sourceJobId") else "INDUSTRY"
+                    self._defer(job, state, phase, wake, cutoff, publish)
                 finally:
                     source_attempt_check.reset(attempt)
         finally:
@@ -144,15 +155,27 @@ class ScheduledTailWorker:
             return
         slot_key = due.isoformat()
         formal_slot_changed = state.get("industrySlot") != slot_key
+        report_due = _retry_due(state, "reportRetryAt", now)
         industry_advanced = formal_slot_changed or _retry_due(state, "industryRetryAt", now)
-        if industry_advanced:
-            job["tail_formal_check"] = formal_slot_changed and due >= slots[1]
+        if industry_advanced or report_due:
+            job["tail_formal_check"] = (formal_slot_changed or report_due) and due >= slots[1]
             try:
                 state = self._source_stage(job, state, "INDUSTRY", cutoff, scheduled_publish,
                                            self.research.stage_industry, job["parameters"].get("previousTradeDate"))
             finally:
                 job.pop("tail_formal_check", None)
             state["industrySlot"] = slot_key
+            report = state.get("reportEvidence", {}).get(day, {})
+            if report.get("status") == "READY":
+                industry_advanced = industry_advanced or report_due
+                state.pop("reportRetryAt", None)
+            elif formal_slot_changed or report_due:
+                state.pop("reportRetryAt", None)
+                retry = self.clock() + timedelta(seconds=REFERENCE_RETRY_SECONDS[-1])
+                if report.get("notBefore"):
+                    retry = max(retry, datetime.fromisoformat(report["notBefore"]))
+                if due.time() >= REPORT_HISTORY_CHECK and retry < cutoff and report.get("code") and can_retry(report):
+                    state["reportRetryAt"] = retry.isoformat()
         now = self.clock()
         if now >= cutoff:
             self._prepare_or_publish(job, state, cutoff, scheduled_publish)

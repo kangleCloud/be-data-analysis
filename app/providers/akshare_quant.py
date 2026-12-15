@@ -19,6 +19,18 @@ SW_SOURCE = "akshare:sw"
 SW_DOMAIN = "www.swsresearch.com"
 
 
+def sw_daily_frame(**params: str) -> Any:
+    """锁定版 AKShare 对零页日报仍读取发布日期列，按无可用日期处理。"""
+    import akshare
+
+    try:
+        return akshare.index_analysis_daily_sw(**params)
+    except KeyError as exc:
+        if exc.args != ("发布日期",):
+            raise
+        return []
+
+
 def sina_symbol(asset_type: str, symbol: str) -> str:
     """把已校验的研究代码转换为固定版本新浪接口的参数。"""
     if asset_type == "INDEX":
@@ -126,6 +138,10 @@ class AkShareQuantProvider:
     def industry_members(self, code: str, *, budget: float | None = None) -> tuple[str, list[dict]]:
         """读取当期申万一级行业成分。"""
         return self._industry("index_component_sw", {"symbol": code}, budget=budget)
+
+    def industry_history(self, code: str, *, budget: float | None = None) -> tuple[str, list[dict]]:
+        """申万分析日报缺日时，核验该行业的正式日线。"""
+        return self._industry("index_hist_sw", {"symbol": code, "period": "day"}, budget=budget)
 
     def industry_minute(self, code: str, *, budget: float | None = None) -> tuple[str, list[dict]]:
         """读取申万行业当日分时。"""

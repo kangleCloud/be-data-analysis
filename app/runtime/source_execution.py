@@ -464,6 +464,9 @@ def _source_worker(queue: Any, url: str, call: SourceCall, keys: QuotaKeys, toke
         if call.function == "tencent_quant_stock_day":
             from app.providers.akshare_quant import tencent_quant_stock_day
             function = tencent_quant_stock_day
+        elif call.function == "index_analysis_daily_sw":
+            from app.providers.akshare_quant import sw_daily_frame
+            function = sw_daily_frame
         elif call.function.startswith("exchange_quant_"):
             from app.providers.exchange_quant_universe import EXCHANGE_QUANT_FUNCTIONS
             function = EXCHANGE_QUANT_FUNCTIONS[call.function]
