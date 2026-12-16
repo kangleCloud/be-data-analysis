@@ -9,10 +9,11 @@ from app.quant.fundamental_preview import FundamentalPreview
 from app.quant.history import SHANGHAI
 from app.quant.repository.fundamentals import FundamentalStore
 from app.quant.repository.mysql_store import MySQLStore
-from app.quant.requests import ConflictError, SECTIONS, STRATEGIES, tail_repairable
+from app.quant.requests import CANDIDATE_GROUPS, ConflictError, SECTIONS, STRATEGIES, tail_repairable
 from app.quant.research import QuantResearch, supports_replay
 from app.quant.tail_comparison import comparison_rows
 from app.quant.tail_signals import SUPPORTED_STRATEGY_VERSIONS
+from app.quant.tail_summary import tail_summary
 
 DEFAULT_SECTION = {"COLLECT": "coverage", "RESEARCH": "candidates", "TAIL_RESEARCH": "candidates",
                    "BACKTEST": "equity", "AI_ANALYSIS": "coverage"}
@@ -53,9 +54,11 @@ class QuantJobService:
         return self.store.submit(owner, request, kind, parameters)
 
     def list_jobs(self, owner: str, page: int, size: int, kind: str | None, status: str | None,
-                  source_job: str | None = None, research_date: str | None = None) -> dict:
+                  source_job: str | None = None, research_date: str | None = None, view: str | None = None) -> dict:
         """分页查询本人及系统任务。"""
         filters = (source_job, research_date) if research_date is not None else ((source_job,) if source_job else ())
+        if view is not None:
+            return self.store.list(owner, page, size, kind, status, *filters, view=view)
         return self.store.list(owner, page, size, kind, status, *filters)
 
     def backtest_options(self, asset_type: str, group: str, start: str, end: str,
@@ -91,11 +94,15 @@ class QuantJobService:
             if supports_replay(result["kind"], saved):
                 boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
                 saved["replayable"] = saved["replayDataFrom"] >= boundary
-        if result.get("result") and result["kind"] == "TAIL_RESEARCH":
-            saved = result["result"]
-            boundary = three_year_boundary(datetime.now(SHANGHAI).date()).isoformat()
+        if result["kind"] == "TAIL_RESEARCH" and (result.get("result") or result["status"] == "SUCCEEDED"):
+            saved = dict(result.get("result") or {})
+            result = {**result, "result": saved}
+            now = datetime.now(SHANGHAI)
+            boundary = three_year_boundary(now.date()).isoformat()
             saved["replayable"] = (saved.get("strategyVersion") in SUPPORTED_STRATEGY_VERSIONS and bool(saved.get("sourceJobId"))
                                    and bool(saved.get("replayDataFrom") and saved["replayDataFrom"] >= boundary))
+            if result["status"] == "SUCCEEDED":
+                saved["tailSummary"] = tail_summary(self.store, owner, job, saved, now)
         return result
 
     def fundamental_detail(self, owner: str, job: str, symbol: str) -> dict:
@@ -106,12 +113,18 @@ class QuantJobService:
         return self.fundamentals.view(symbol, *cutoff)
 
     def rows(self, owner: str, job: str, page: int, size: int, section: str | None,
-             strategy: str | None, symbol: str | None, keyword: str | None) -> dict:
+             strategy: str | None, symbol: str | None, keyword: str | None,
+             candidate_group: str | None = None) -> dict:
         """按任务类别、分区和筛选条件读取归档明细。"""
         result = self._require_job(owner, job)
         section = section or DEFAULT_SECTION[result["kind"]]
         if section not in SECTIONS:
             raise JobQueryError("结果分区无效")
+        if candidate_group is not None:
+            if candidate_group not in CANDIDATE_GROUPS:
+                raise JobQueryError("候选分组无效")
+            if result["kind"] != "TAIL_RESEARCH" or section != "candidates":
+                raise JobQueryError("候选分组仅支持隔夜联合候选")
         if section == "comparison":
             if result["kind"] != "TAIL_RESEARCH" or any(value is not None for value in (strategy, symbol, keyword)):
                 raise JobQueryError("次日对照只支持隔夜联合研究")
@@ -123,6 +136,9 @@ class QuantJobService:
         if symbol is not None and (section != "factors" or not re.fullmatch(r"[0-9]{6}", symbol)):
             raise JobQueryError("证券代码筛选仅支持因子结果")
         keyword = keyword.strip() if keyword is not None else ""
+        if candidate_group is not None:
+            return self.store.rows(owner, job, section, page, size, strategy, symbol, keyword,
+                                   candidate_group=candidate_group)
         if keyword:
             if section != "candidates":
                 raise JobQueryError("证券关键词筛选仅支持候选结果")

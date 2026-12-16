@@ -13,6 +13,8 @@ from app.quant.tail_signals import PRE_WEAK_STRATEGY_VERSIONS
 
 KINDS = ("COLLECT", "RESEARCH", "TAIL_RESEARCH", "BACKTEST", "AI_ANALYSIS")
 STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")
+JOB_VIEWS = ("COMPACT",)
+CANDIDATE_GROUPS = ("RANKED", "WATCH", "UNVERIFIED", "EXCLUDED")
 SECTIONS = ("coverage", "candidates", "factors", "orders", "trades", "equity", "marketData", "evidence", "comparison")
 PHASES = ("sampleIn", "validation", "sampleOut")
 COSTS = ("buyCommission", "sellCommission", "sellTax", "slippage", "minCommission")

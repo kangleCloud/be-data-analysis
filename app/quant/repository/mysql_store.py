@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from pymysql.cursors import Cursor
 from pymysql.err import MySQLError, OperationalError
-from sqlalchemy import column, create_engine, func, literal_column, or_, select, table, text
+from sqlalchemy import and_, case, column, create_engine, func, literal_column, or_, select, table, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import NullPool
 
@@ -49,7 +49,7 @@ JOB_COLUMNS = """job_id AS jobId, request_id AS requestId, kind, status, quality
                   create_time AS createdAt, update_time AS updatedAt, result, error,
                   CASE WHEN kind IN ('RESEARCH','TAIL_RESEARCH') THEN """ + JOB_RESEARCH_DATE + " END AS researchDate"
 JOB_TABLE = table("quant_analysis_job", column("job_id"), column("owner_id"), column("kind"),
-                  column("status"), column("create_time"))
+                  column("status"), column("quality"), column("create_time"))
 FUNDAMENTAL_JOB = "(kind='COLLECT' AND (parameters->>'$.dataType' <=> 'FUNDAMENTALS'))"
 MARKET_COLLECTION = "(kind='COLLECT' AND COALESCE(parameters->>'$.dataType','') IN ('DAILY','MINUTE','TRADES'))"
 SCHEDULED_TAIL_JOB = "(kind='TAIL_RESEARCH' AND (parameters->>'$.scheduled' <=> 'true'))"
@@ -65,6 +65,37 @@ PRUNE_FACTOR = """(target.series NOT IN ('QFQ','HFQ') OR EXISTS (
                        AND newer.asset_type=target.asset_type AND newer.symbol=target.symbol
                        AND newer.trade_date>target.trade_date AND newer.trade_date<%s
                        AND newer.available_time<=GREATEST(target.available_time,%s)))"""
+WEAK_RANK = "JSON_EXTRACT(r.body,'$.weakMarketRank')"
+POSITIVE_WEAK_RANK = (
+    f"COALESCE(JSON_TYPE({WEAK_RANK}) IN ('INTEGER','DOUBLE','DECIMAL') AND {WEAK_RANK}>CAST('0' AS JSON),FALSE)"
+)
+CANDIDATE_GROUP_FILTERS = {
+    "RANKED": f"(r.body->>'$.decision'='SELECTED' OR (r.body->>'$.decision'='WATCH' AND {POSITIVE_WEAK_RANK}))",
+    "WATCH": f"r.body->>'$.decision'='WATCH' AND NOT {POSITIVE_WEAK_RANK}",
+    "UNVERIFIED": "r.body->>'$.decision'='UNVERIFIED'",
+    "EXCLUDED": "r.body->>'$.decision'='EXCLUDED'",
+}
+
+
+def _nonempty_json_text(path: str):
+    return func.nullif(func.nullif(func.trim(literal_column(path)), ""), "null")
+
+
+def _compact_jobs(filters: list):
+    job = JOB_TABLE.c
+    day = func.coalesce(_nonempty_json_text("parameters->>'$.asOf'"), _nonempty_json_text("result->>'$.asOf'"))
+    source = func.coalesce(_nonempty_json_text("result->>'$.sourceJobId'"),
+                           _nonempty_json_text("parameters->>'$.sourceJobId'"))
+    grouped = and_(job.kind == "TAIL_RESEARCH", job.status == "SUCCEEDED", day.is_not(None), source.is_not(None))
+    replay = or_(_nonempty_json_text("result->>'$.replayedFromJobId'").is_not(None),
+                 _nonempty_json_text("parameters->>'$.replayJobId'").is_not(None))
+    priority = case((or_(job.quality == "UNAVAILABLE", job.quality.is_(None)), 2), (replay, 1), else_=0)
+    position = func.row_number().over(
+        partition_by=(case((grouped, day)), case((grouped, source)), case((~grouped, job.job_id))),
+        order_by=(priority, job.create_time.desc(), job.job_id.desc()),
+    ).label("archive_position")
+    ranked = select(job.job_id, position).where(*filters).cte("ranked_jobs")
+    return job.job_id.in_(select(ranked.c.job_id).where(ranked.c.archive_position == 1))
 
 
 def write_batches(cursor: Any, statement: str, rows: Iterable[tuple]) -> None:
@@ -232,7 +263,7 @@ class MySQLStore:
             return self._job(cursor.fetchone())
 
     def list(self, owner: str, page: int, size: int, kind: str | None, status: str | None,
-             source_job_id: str | None = None, research_date: str | None = None) -> dict:
+             source_job_id: str | None = None, research_date: str | None = None, *, view: str | None = None) -> dict:
         """按权限范围及筛选项分页读取任务。"""
         job = JOB_TABLE.c
         filters = [job.owner_id.in_((owner, "SYSTEM"))]
@@ -248,6 +279,10 @@ class MySQLStore:
             filters.append(job.status.in_((status, FUNDAMENTAL_JOB_STATUS[status])))
         elif status is not None:
             filters.append(job.status == status)
+        elif view == "COMPACT":
+            filters.append(job.status != "FAILED")
+        if view == "COMPACT":
+            filters = [_compact_jobs(filters)]
         order = (job.create_time.desc(), job.job_id.desc())
         if kind == "TAIL_RESEARCH":
             order = (literal_column("researchDate").desc(), *order)
@@ -268,7 +303,8 @@ class MySQLStore:
             return self._job(cursor.fetchone())
 
     def rows(self, owner: str, job_id: str, section: str, page: int, size: int,
-             strategy: str | None = None, symbol: str | None = None, keyword: str = "") -> dict:
+             strategy: str | None = None, symbol: str | None = None, keyword: str = "", *,
+             candidate_group: str | None = None) -> dict:
         """按任务和结果分区分页读取持久化结果。"""
         args = job_id, owner, section
         condition = "r.job_id=%s AND j.owner_id IN (%s,'SYSTEM') AND r.section=%s"
@@ -278,6 +314,8 @@ class MySQLStore:
         if symbol is not None:
             condition += " AND r.symbol_key=%s"
             args += (symbol,)
+        if candidate_group is not None:
+            condition += " AND j.kind='TAIL_RESEARCH' AND " + CANDIDATE_GROUP_FILTERS[candidate_group]
         if keyword:
             if keyword.isascii() and keyword.isdecimal():
                 condition += " AND r.body->>'$.symbol' LIKE %s"
@@ -295,6 +333,18 @@ class MySQLStore:
                 JOIN quant_analysis_job AS j ON j.job_id=r.job_id WHERE {condition}
                 ORDER BY r.row_index LIMIT %s OFFSET %s""", (*args, size, (page - 1) * size))
             return {"list": [self._named_body(row) for row in cursor.fetchall()], "total": total}
+
+    def tail_candidate_facts(self, owner: str, job_id: str) -> list[dict]:
+        """读取尾盘摘要所需的全量归档字段，保留 JSON 的数值和空值类型。"""
+        fields = ("decision", "weakMarketRank", "sectorQualified", "sectorQualifiedRank", "industryCode",
+                  "industryTailReturn")
+        projection = ", ".join(f"'{field}',r.body->'$.{field}'" for field in fields)
+        with self.cursor(stage="read_tail_summary") as cursor:
+            cursor.execute(f"""SELECT JSON_OBJECT({projection}) AS facts FROM quant_analysis_row AS r
+                JOIN quant_analysis_job AS j ON j.job_id=r.job_id
+                WHERE r.job_id=%s AND j.owner_id IN (%s,'SYSTEM') AND r.section='candidates'
+                  AND j.kind='TAIL_RESEARCH' AND j.status='SUCCEEDED'""", (job_id, owner))
+            return [json.loads(row["facts"]) for row in cursor.fetchall()]
 
     def overnight_archives(self, owner: str, start: str, end: str, visible: datetime) -> list[dict]:
         """列出申请人可见、已完成且包含短期模式的研究批次时点。"""
