@@ -18,7 +18,7 @@ from app.quant.nightly_retry import NightlyDataPending
 from app.quant.observability import log_job
 from app.quant.overnight import simulate_overnight
 from app.quant.pool import Instrument
-from app.quant.requests import OVERNIGHT_DAILY, parameters_for
+from app.quant.requests import OVERNIGHT_DAILY, parameters_for, tail_repairable
 from app.quant.research import COVERAGE_VERSION, QuantResearch, _evidence_batches, supports_replay
 from app.quant.evidence import three_year_boundary
 from app.quant.lease import LeaseLostError
@@ -404,12 +404,9 @@ class QuantWorker:
         """依据允许访问的原归档补缺，原发布证据和时间保持不变。"""
         owner, day = job["owner_id"], job["parameters"]["asOf"]
         prior = self.store.get(owner, old_id)
-        if (prior is None or prior["status"] != "SUCCEEDED" or prior["kind"] != "TAIL_RESEARCH"
-                or prior["quality"] not in ("LIMITED", "UNAVAILABLE")):
+        if prior is None or not tail_repairable(prior):
             raise ValueError("指定隔夜联合研究不存在或没有可补采缺口")
         saved = prior.get("result") or {}
-        if not saved.get("scheduledPublishAt"):
-            raise ValueError("指定归档不是定时发布批次")
         if saved.get("asOf") != day:
             raise ValueError("原隔夜联合研究与当前补采日期不一致")
         original = self.store.run_input(owner, old_id)
@@ -430,8 +427,8 @@ class QuantWorker:
                     break
                 page += 1
             quality = "UNAVAILABLE"
-            result = {"asOf": day, "strategyVersion": saved.get("strategyVersion") or STRATEGY_VERSION,
-                      "marketStatus": "UNVERIFIED", "selectedCount": 0,
+            result = {"asOf": day, "strategyVersion": STRATEGY_VERSION,
+                      "marketStatus": "UNVERIFIED", "selectedCount": 0, "weakMarketWatchCount": 0,
                       "reasons": ["同日短期研究仍未完成或不可用"], "progress": saved.get("progress", {})}
             rows = {"coverage": coverage, "evidence": _evidence_batches(self.store.evidence_ids(owner, old_id))}
         else:

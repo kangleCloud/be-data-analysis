@@ -20,8 +20,9 @@ from app.quant.evidence import PinnedSeries, Revision, digest, universe_key
 from app.quant.repository.mysql_store import MySQLStore
 from app.quant.tail_signals import (
     AGGREGATE_STRATEGY_VERSIONS, COUNTED_MINUTE_REASONS, DEFAULT_MINUTE_POLICY, LEGACY_STRATEGY_VERSION,
-    STRATEGY_VERSION, SUPPORTED_STRATEGY_VERSIONS, IndustryInput, MinuteAssessment, MinutePolicy, StockInput,
-    assess_minutes, confirm_tail, decision_counts, market_context, number, rank_daily, sector_tail_return,
+    STRATEGY_VERSION, SUPPORTED_STRATEGY_VERSIONS, TAIL_GAP_STRATEGY_VERSIONS, IndustryInput, MinuteAssessment,
+    MinutePolicy, StockInput, assess_minutes, confirm_tail, decision_counts, market_allows_ranking, market_context,
+    number, rank_daily, sector_tail_return,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -37,6 +38,10 @@ REPORT_HISTORY_CHECK = time(19)
 RETURN_OFFSETS = (21, 6, 2, 1)
 STOCK_MINUTE_SERIES = {1: "MINUTE1", 5: "MINUTE5", 15: "MINUTE15"}
 MINUTE_COVERAGE_COUNTS = ("reconciled", "missingAnchor", "missingContinuous", "missingClose", "unverifiedIntraday")
+
+
+def _missing_industry_dates(dates: list[str], report: dict) -> list[str]:
+    return [dates[-offset] for offset in RETURN_OFFSETS if len(dates) >= offset and dates[-offset] not in report]
 
 
 @dataclass(frozen=True)
@@ -331,7 +336,7 @@ class TailResearch:
         self.clock = clock or (lambda: datetime.now(SHANGHAI))
 
     def _minute_policy(self, state: dict, version: str) -> MinutePolicy:
-        if version != STRATEGY_VERSION:
+        if version not in TAIL_GAP_STRATEGY_VERSIONS:
             return DEFAULT_MINUTE_POLICY
         if "minutePolicy" not in state:
             state["minutePolicy"] = minute_policy_for_store(self.store).frozen()
@@ -594,26 +599,27 @@ class TailResearch:
     def stage_stocks(self, job: dict, state: dict, parent: dict, cutoff: datetime, *,
                      prior: PinnedSeries | None = None, repair_industry: bool = False,
                      version: str = STRATEGY_VERSION) -> dict:
-        """基于同日父研究与申万行业证据，仅收集合格证券的收盘分钟。"""
+        """仅采集通过筛选的个股分钟，独立核验辅助展示的上证指数。"""
         day = job["parameters"]["asOf"]
         policy = self._minute_policy(state, version)
         _, _, daily, short, market = self._base(job, parent)
         state.update(stockReady=0, stockTotal=0, stockRetryAt=None)
-        if market["marketStatus"] != "READY" or not short:
-            self._checkpoint(job, state)
-            return state
-        for offset in RETURN_OFFSETS[:-1]:
-            if len(daily.dates) >= offset and self.clock() < cutoff:
-                self._report(job, state, daily.dates[-offset], cutoff, prior)
-                self._checkpoint(job, state)
-        report, members, _ = self._industry_inputs(day, daily.dates, min(self.clock(), cutoff), prior)
-        industries = _observed_industries(report, members, daily.dates)
-        ranked = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market)
-        eligible = sorted((row for row in ranked if row.get("sectorQualified")),
-                          key=lambda row: row["sectorQualifiedRank"])
-        if repair_industry:
-            for code in sorted({row["industryCode"] for row in eligible}):
-                self._industry_tail(job, state, code, report[day][code]["close"], cutoff, prior, version)
+        eligible = []
+        if market_allows_ranking(market, version) and short:
+            for offset in RETURN_OFFSETS[:-1]:
+                if len(daily.dates) >= offset and self.clock() < cutoff:
+                    self._report(job, state, daily.dates[-offset], cutoff, prior)
+                    self._checkpoint(job, state)
+            report, members, _ = self._industry_inputs(day, daily.dates, min(self.clock(), cutoff), prior)
+            industries = _observed_industries(report, members, daily.dates)
+            ranked = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market,
+                                version=version)
+            eligible = sorted((row for row in ranked if row.get("sectorQualified")),
+                              key=lambda row: row["sectorQualifiedRank"])
+            if repair_industry:
+                for code in sorted({row["industryCode"] for row in eligible}):
+                    self._industry_tail(job, state, code, report[day][code]["close"], cutoff, prior, version)
+
         entries = state.setdefault("stockEvidence", {})
         aggregate_entries = state.setdefault("stockAggregateEvidence", {})
         scopes = {entry["symbol"] for entry in eligible}
@@ -660,6 +666,8 @@ class TailResearch:
             update_retry()
             self._checkpoint(job, state)
 
+        if len(daily.dates) < 2 or daily.dates[-1] != day:
+            return state
         indices = state.setdefault("indexEvidence", {})
         for stamp in daily.dates[-2:]:
             if self.clock() >= cutoff:
@@ -716,7 +724,7 @@ class TailResearch:
         report, members, industry_refs = self._industry_inputs(day, daily.dates, cutoff, prior)
         refs.update(industry_refs)
         ranked = rank_daily(short, daily.stocks, _observed_industries(report, members, daily.dates),
-                            daily.benchmark, daily.benchmark_20d, market)
+                            daily.benchmark, daily.benchmark_20d, market, version=version)
         eligible = [row for row in ranked if row.get("sectorQualified")]
         for symbol in sorted({row["symbol"] for row in eligible}):
             daily_bar = daily.stocks[symbol].daily_bar
@@ -747,10 +755,10 @@ class TailResearch:
                 "universeRevisionId": source.get("universeRevisionId"), "strategyVersion": version,
                 "replayDataFrom": daily.dates[0] if daily.dates else day, "revisionIds": sorted(refs),
                 "auditRevisionIds": sorted(audited - refs), "coverage": coverage}
-        missing = [daily.dates[-n] for n in RETURN_OFFSETS if len(daily.dates) >= n and daily.dates[-n] not in report]
-        if missing and short and market["marketStatus"] == "READY":
+        missing = _missing_industry_dates(daily.dates, report)
+        if missing and short and market_allows_ranking(market, version):
             frozen["missingIndustryDates"] = missing
-        if version == STRATEGY_VERSION:
+        if version in TAIL_GAP_STRATEGY_VERSIONS:
             frozen["minutePolicy"] = policy.frozen()
         return frozen
 
@@ -810,7 +818,8 @@ class TailResearch:
         version_id = frozen["strategyVersion"]
         if version_id not in SUPPORTED_STRATEGY_VERSIONS:
             raise ValueError("隔夜联合研究策略版本不可重放")
-        policy = MinutePolicy.restore(frozen.get("minutePolicy")) if version_id == STRATEGY_VERSION else DEFAULT_MINUTE_POLICY
+        policy = (MinutePolicy.restore(frozen.get("minutePolicy"))
+                  if version_id in TAIL_GAP_STRATEGY_VERSIONS else DEFAULT_MINUTE_POLICY)
         day = frozen["asOf"]
         cutoff = datetime.fromisoformat(frozen["evidenceCutoff"])
         pinned = self.store.pinned(frozen["revisionIds"])
@@ -828,7 +837,7 @@ class TailResearch:
                 revision = _latest(series, kind, symbol, day, cutoff, pinned)
                 if revision is None:
                     continue
-                if version_id == STRATEGY_VERSION and series == "MINUTE1" and (
+                if version_id in TAIL_GAP_STRATEGY_VERSIONS and series == "MINUTE1" and (
                         kind != "STOCK" or not self._usable(_stock_minute_key(1, symbol, day), revision, cutoff)):
                     continue
                 target = {SW_MEMBERS: members, "MINUTE1": minutes, SW_MINUTE: tails}[series]
@@ -838,9 +847,13 @@ class TailResearch:
                 if self._usable(EvidenceKey(series, kind, symbol, day, SINA_SOURCE), revision, cutoff):
                     supplements[symbol][int(series.removeprefix("MINUTE"))] = revision.body
         industries = _observed_industries(report, members, daily.dates)
-        rows = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market)
+        rows = rank_daily(short, daily.stocks, industries, daily.benchmark, daily.benchmark_20d, market,
+                          version=version_id)
         # 旧批次没有缺日清单，保持原候选行和数据版本不变。
+        weak_market = version_id == STRATEGY_VERSION and market["marketStatus"] == "WEAK"
         missing_dates = frozen.get("missingIndustryDates")
+        if weak_market and short and missing_dates is None:
+            missing_dates = _missing_industry_dates(daily.dates, report)
         if missing_dates:
             report_gap = f"{'、'.join(missing_dates)} 申万一级行业正式收盘价缺失，无法核验行业收益"
             for row in rows:
@@ -849,9 +862,11 @@ class TailResearch:
         tail_returns = {code: sector_tail_return(points, report[day][code]["close"], version=version_id)
                         for code, points in tails.items() if code in report.get(day, {})}
         candidates = confirm_tail(rows, daily.stocks, minutes, tail_returns, version=version_id,
-                                  supplements=supplements, policy=policy)
+                                  supplements=supplements, policy=policy, weak_market=weak_market)
         counts = decision_counts(candidates)
-        reasons = [market["marketReason"]] if market["marketReason"] else []
+        if version_id == STRATEGY_VERSION:
+            counts["weakMarketWatchCount"] = sum("weakMarketRank" in row for row in candidates)
+        reasons = [market["marketReason"]] if market["marketReason"] and not weak_market else []
         non_minute_reasons = list(reasons)
         if counts["unverifiedCount"] and not reasons:
             if version_id != LEGACY_STRATEGY_VERSION:
@@ -863,8 +878,8 @@ class TailResearch:
                         non_minute_reasons.append(message)
             else:
                 reasons.append("部分候选缺少行业、同业或尾盘证据")
-        if not counts["selectedCount"] and not reasons:
-            reasons.append("无满足联合选股条件的候选")
+        if not counts["selectedCount"] and not counts.get("weakMarketWatchCount") and not reasons:
+            reasons.append("无满足弱市观察条件的候选" if weak_market else "无满足联合选股条件的候选")
             non_minute_reasons = list(reasons)
         auxiliary = {}
         if len(daily.dates) >= 2:
@@ -872,7 +887,7 @@ class TailResearch:
                       for row in pinned.series("DAILY", "INDEX", SHANGHAI_INDEX, daily.dates[-2], day, cutoff)}
             auxiliary["shanghaiReturn"] = _price_return(prices, daily.dates[-2], day)
         version_inputs = [version_id, frozen["sourceDataVersion"], frozen["revisionIds"], market, candidates]
-        if version_id == STRATEGY_VERSION:
+        if version_id in TAIL_GAP_STRATEGY_VERSIONS:
             version_inputs.append(policy.frozen())
         quality = ("UNAVAILABLE" if not daily.stocks else "LIMITED") if market["marketStatus"] == "UNVERIFIED" else (
             "LIMITED" if counts["unverifiedCount"] else "AVAILABLE")
@@ -888,7 +903,7 @@ class TailResearch:
         if version_id in AGGREGATE_STRATEGY_VERSIONS:
             coverage = [row["minuteCoverage"] for row in candidates if "minuteCoverage" in row]
             minute_counts = {f"{key}Count": sum(bool(row.get(key)) for row in coverage) for key in MINUTE_COVERAGE_COUNTS}
-            if version_id == STRATEGY_VERSION:
+            if version_id in TAIL_GAP_STRATEGY_VERSIONS:
                 minute_counts.update(anchorFallbackCount=sum("anchorFallbackAt" in row for row in coverage),
                                      continuousAcceptedCount=sum(row["continuousGapAccepted"] for row in coverage))
                 result["minutePolicy"] = policy.frozen()

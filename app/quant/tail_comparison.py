@@ -7,7 +7,7 @@ from app.quant.history import SHANGHAI
 from app.quant.research import _qualification, _restore_snapshot
 from app.quant.evidence import universe_key
 from app.quant.repository.mysql_store import MySQLStore
-from app.quant.tail_signals import number
+from app.quant.tail_signals import STRATEGY_VERSION, number
 
 GROUPS = ("SHORT", "SECTOR", "TAIL")
 
@@ -75,11 +75,13 @@ def comparison_rows(store: MySQLStore, owner: str, job: dict, now: datetime) -> 
     if next_day is None:
         return [{**row, "status": "PENDING", "reason": "等待可核验的下一交易日"} for row in blocked]
     rows = _tail_rows(store, owner, job["jobId"])
+    tail_rank = ("weakMarketRank" if result.get("marketStatus") == "WEAK"
+                 and result.get("strategyVersion") == STRATEGY_VERSION else "rank")
     pools = {
         "SHORT": sorted(rows, key=lambda row: (row["shortRank"], row["symbol"])),
         "SECTOR": sorted((row for row in rows if row.get("sectorQualifiedRank")),
                          key=lambda row: row["sectorQualifiedRank"]),
-        "TAIL": sorted((row for row in rows if row.get("rank")), key=lambda row: row["rank"]),
+        "TAIL": sorted((row for row in rows if row.get(tail_rank)), key=lambda row: row[tail_rank]),
     }
     matched = min(map(len, pools.values()))
     opening = datetime.combine(date.fromisoformat(next_day), time(9, 30), SHANGHAI)

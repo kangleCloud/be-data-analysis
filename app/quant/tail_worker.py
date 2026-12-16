@@ -238,7 +238,7 @@ class ScheduledTailWorker:
                 state.pop("sourceJobId", None)
                 reason = "20:59 证据截止时同日短期研究尚未完成或不可用"
                 output = ("UNAVAILABLE", {"strategyVersion": STRATEGY_VERSION,
-                                          "marketStatus": "UNVERIFIED", "selectedCount": 0,
+                                          "marketStatus": "UNVERIFIED", "selectedCount": 0, "weakMarketWatchCount": 0,
                                           "reasons": [reason]}, self.research.staged_rows(state, day, cutoff))
             else:
                 state["sourceJobId"] = parent["jobId"]
@@ -251,7 +251,7 @@ class ScheduledTailWorker:
                 except ValueError as exc:
                     LOGGER.warning("尾盘定稿证据不可核验 jobId=%s type=%s", job["job_id"], type(exc).__name__)
                     output = ("UNAVAILABLE", {"strategyVersion": STRATEGY_VERSION,
-                                              "marketStatus": "UNVERIFIED", "selectedCount": 0,
+                                              "marketStatus": "UNVERIFIED", "selectedCount": 0, "weakMarketWatchCount": 0,
                                               "reasons": ["截止证据无法完成联合研究，可按缺口补采"]},
                               self.research.staged_rows(state, day, cutoff))
         if self.clock() < publish_at:

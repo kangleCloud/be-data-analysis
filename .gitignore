@@ -85,3 +85,7 @@ exports/
 
 # Keep documented directory placeholders
 !.gitkeep
+
+# test files
+test/
+tests/
