@@ -56,6 +56,27 @@ def _tail_rows(store: MySQLStore, owner: str, identifier: str) -> list[dict]:
         page += 1
 
 
+def next_trade_date(store: MySQLStore, day: str, now: datetime) -> str | None:
+    """只从可见归档日历读取下一交易日。"""
+    calendar = store.calendar_span(day, now)
+    dates = calendar.body["tradeDates"] if calendar else ()
+    return next((stamp for stamp in dates if stamp > day), None) if day in dates else None
+
+
+def tail_signal_status(signal_at: str | None, following: str | None) -> str:
+    """以实际发布时间与下一交易日上海时间 09:30 比较。"""
+    if not signal_at or not following:
+        return "UNKNOWN"
+    try:
+        published = datetime.fromisoformat(signal_at)
+        opening = datetime.combine(date.fromisoformat(following), time(9, 30), SHANGHAI)
+    except (ValueError, TypeError):
+        return "UNKNOWN"
+    if published.utcoffset() is None:
+        return "UNKNOWN"
+    return "LATE_SIGNAL" if published >= opening else "ON_TIME"
+
+
 def comparison_rows(store: MySQLStore, owner: str, job: dict, now: datetime) -> list[dict]:
     """按当日三个候选排序选同样数量，缺次日样本不补位。"""
     result = job.get("result") or {}
@@ -69,9 +90,7 @@ def comparison_rows(store: MySQLStore, owner: str, job: dict, now: datetime) -> 
     if not result.get("sourceJobId") and job.get("quality") == "UNAVAILABLE":
         return [{**row, "reason": "证据截止时尚无可用的同日短期研究"} for row in blocked]
     day = result["asOf"]
-    calendar = store.calendar_span(day, now)
-    dates = calendar.body["tradeDates"] if calendar else ()
-    next_day = next((stamp for stamp in dates if stamp > day), None) if day in dates else None
+    next_day = next_trade_date(store, day, now)
     if next_day is None:
         return [{**row, "status": "PENDING", "reason": "等待可核验的下一交易日"} for row in blocked]
     rows = _tail_rows(store, owner, job["jobId"])
@@ -84,10 +103,12 @@ def comparison_rows(store: MySQLStore, owner: str, job: dict, now: datetime) -> 
         "TAIL": sorted((row for row in rows if row.get(tail_rank)), key=lambda row: row[tail_rank]),
     }
     matched = min(map(len, pools.values()))
-    opening = datetime.combine(date.fromisoformat(next_day), time(9, 30), SHANGHAI)
     closing = datetime.combine(date.fromisoformat(next_day), time(15), SHANGHAI)
-    published = datetime.fromisoformat(result["signalAt"])
-    fallback = "LATE_SIGNAL" if published >= opening else ("UNAVAILABLE" if not matched else "PENDING")
+    signal = tail_signal_status(result.get("signalAt"), next_day)
+    if signal == "UNKNOWN":
+        return [{**row, "status": "PENDING", "nextTradeDate": next_day, "reason": "等待可核验的发布时间"}
+                for row in blocked]
+    fallback = signal if signal == "LATE_SIGNAL" else ("UNAVAILABLE" if not matched else "PENDING")
     reason = {"LATE_SIGNAL": "联合名单在次日开盘后发布", "UNAVAILABLE": "三组没有可比较的等量候选",
               "PENDING": "等待次日收盘后归档行情"}[fallback]
     selected = {group: [row["symbol"] for row in pool[:matched]] for group, pool in pools.items()}

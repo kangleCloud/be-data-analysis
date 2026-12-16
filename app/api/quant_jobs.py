@@ -12,7 +12,7 @@ from app.quant.fundamental_preview import PreviewUnavailable
 from app.quant.job_service import JobNotFoundError, JobQueryError, QuantJobService
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.requests import (
-    KINDS, PERIODS, STATUSES, ConflictError, backtest_options_for, bounded_date,
+    JOB_VIEWS, KINDS, PERIODS, STATUSES, ConflictError, backtest_options_for, bounded_date,
     coverage_audit_for, owner_text, parameters_for, uuid_text,
 )
 
@@ -72,16 +72,19 @@ def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
     def list_jobs(ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
                   pageSize: Annotated[int, Query(ge=1, le=100)] = 20,
                   kind: str | None = None, status: str | None = None,
-                  sourceJobId: str | None = None, researchDate: str | None = None) -> dict:
+                  sourceJobId: str | None = None, researchDate: str | None = None,
+                  view: str | None = None) -> dict:
         owner, source_job = identity(ownerId, sourceJobId)
         if kind is not None and kind not in KINDS or status is not None and status not in STATUSES:
             raise HTTPException(422, "任务类型或状态筛选无效")
+        if view is not None and view not in JOB_VIEWS:
+            raise HTTPException(422, "任务列表视图无效")
         if researchDate is not None:
             try:
                 researchDate = date_text(researchDate)
             except ValueError as exc:
                 raise HTTPException(422, "研究日须为 YYYY-MM-DD") from exc
-        return db(service.list_jobs, owner, pageNum, pageSize, kind, status, source_job, researchDate)
+        return db(service.list_jobs, owner, pageNum, pageSize, kind, status, source_job, researchDate, view)
 
     @router.get("/backtest-options", summary="分页查询可回测证券", dependencies=[Depends(require_store)])
     def backtest_options(ownerId: str, assetType: str, group: str, startDate: str, endDate: str,
@@ -149,8 +152,9 @@ def create_quant_jobs_router(settings: Settings, store: Any) -> APIRouter:
     def rows(job_id: str, ownerId: str, pageNum: Annotated[int, Query(ge=1)] = 1,
              pageSize: Annotated[int, Query(ge=1, le=100)] = 20, section: str | None = None,
              strategy: str | None = None, symbol: str | None = None,
-             keyword: Annotated[str | None, Query(max_length=100)] = None) -> dict:
+             keyword: Annotated[str | None, Query(max_length=100)] = None,
+             candidateGroup: str | None = None) -> dict:
         owner, job = identity(ownerId, job_id)
-        return db(service.rows, owner, job, pageNum, pageSize, section, strategy, symbol, keyword)
+        return db(service.rows, owner, job, pageNum, pageSize, section, strategy, symbol, keyword, candidateGroup)
 
     return router
