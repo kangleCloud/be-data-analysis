@@ -12,9 +12,12 @@ from app.quant.history import SINA_SOURCE
 LEGACY_STRATEGY_VERSION = "short-sector-tail-1"
 V2_STRATEGY_VERSION = "short-sector-tail-2"
 V3_STRATEGY_VERSION = "short-sector-tail-3"
-STRATEGY_VERSION = "short-sector-tail-4"
-AGGREGATE_STRATEGY_VERSIONS = (V3_STRATEGY_VERSION, STRATEGY_VERSION)
-SUPPORTED_STRATEGY_VERSIONS = (LEGACY_STRATEGY_VERSION, V2_STRATEGY_VERSION, *AGGREGATE_STRATEGY_VERSIONS)
+V4_STRATEGY_VERSION = "short-sector-tail-4"
+STRATEGY_VERSION = "short-sector-tail-5"
+TAIL_GAP_STRATEGY_VERSIONS = (V4_STRATEGY_VERSION, STRATEGY_VERSION)
+AGGREGATE_STRATEGY_VERSIONS = (V3_STRATEGY_VERSION, *TAIL_GAP_STRATEGY_VERSIONS)
+PRE_WEAK_STRATEGY_VERSIONS = (LEGACY_STRATEGY_VERSION, V2_STRATEGY_VERSION, V3_STRATEGY_VERSION, V4_STRATEGY_VERSION)
+SUPPORTED_STRATEGY_VERSIONS = (*PRE_WEAK_STRATEGY_VERSIONS, STRATEGY_VERSION)
 BASE_FACTORS = frozenset(("amount_20d", "volatility_20d", "macd_confirmation", "kdj_confirmation",
                           "volume_confirmation", "turnover_confirmation"))
 TAIL_PRIORITY = {"BREAKOUT_PULLBACK": 0, "ABOVE_VWAP_RISE": 1, "VWAP_SUPPORT": 2}
@@ -247,6 +250,12 @@ def market_context(stocks: dict[str, StockInput], benchmark: float | None) -> di
             "unknownCount": unknown, "marketReason": reason}
 
 
+def market_allows_ranking(market: dict, version: str) -> bool:
+    """证据完整的弱市在新版继续筛选观察候选。"""
+    status = market["marketStatus"]
+    return status == "READY" or (version == STRATEGY_VERSION and status == "WEAK")
+
+
 def _percentile(value: float, ordered: list[float]) -> float:
     below, through = bisect_left(ordered, value), bisect_right(ordered, value)
     return (below + (through - below + 1) / 2) / len(ordered)
@@ -290,7 +299,8 @@ def _peer_breadth(symbol: str, members: tuple[str, ...], stocks: dict[str, Stock
 
 
 def rank_daily(short: list[dict], stocks: dict[str, StockInput], industries: dict[str, IndustryInput],
-               benchmark: float | None, benchmark_20d: float | None, market: dict) -> list[dict]:
+               benchmark: float | None, benchmark_20d: float | None, market: dict, *,
+               version: str = STRATEGY_VERSION) -> list[dict]:
     """冻结比较组百分位，然后对个股与排除自身的行业宽度做当日验证。"""
     owner_industries: dict[str, list[str]] = defaultdict(list)
     sector_values = {}
@@ -336,7 +346,7 @@ def rank_daily(short: list[dict], stocks: dict[str, StockInput], industries: dic
             row.update(score=base + .20 * _percentile(own5, stock_5d)
                        + .10 * _percentile(sector_values[code], sector_pool) + .10 * _percentile(own20, stock_20d),
                        stockIndustryReturn5d=own5, stockIndustryReturn20d=own20, industryBenchmarkReturn20d=sector_values[code])
-        if market["marketStatus"] != "READY":
+        if not market_allows_ranking(market, version):
             row.update(decision="WATCH" if market["marketStatus"] == "WEAK" else "UNVERIFIED",
                        reason=market["marketReason"])
             continue
@@ -414,7 +424,7 @@ def assess_minutes(rows: list[dict], daily: dict | None, *, version: str = STRAT
     active = [points[point] for point in active_points]
     close = points.get(CLOSE_TIME)
     gaps = minute_gaps(rows) if version in AGGREGATE_STRATEGY_VERSIONS else None
-    allows_tail_gaps = version == STRATEGY_VERSION
+    allows_tail_gaps = version in TAIL_GAP_STRATEGY_VERSIONS
     anchor = points.get(TAIL_START)
     if allows_tail_gaps:
         if gaps.close:
@@ -573,7 +583,7 @@ def _classify(pre: list[dict], active: list[dict], close: dict, stock: StockInpu
 def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[str, list[dict]],
                  industry_tails: dict[str, float | None], *, version: str = STRATEGY_VERSION,
                  supplements: dict[str, dict[int, list[dict]]] | None = None,
-                 policy: MinutePolicy = DEFAULT_MINUTE_POLICY) -> list[dict]:
+                 policy: MinutePolicy = DEFAULT_MINUTE_POLICY, weak_market: bool = False) -> list[dict]:
     """使用同业尾盘和个股完整分钟证据确认形态、排名。"""
     for row in rows:
         if not row.get("sectorQualified"):
@@ -591,7 +601,7 @@ def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[
                                      "missingAnchor": gaps.anchor,
                                      "missingContinuous": gaps.continuous, "missingClose": gaps.close,
                                      "unverifiedIntraday": gap == MINUTE_INTRADAY_GAP}
-            if version == STRATEGY_VERSION:
+            if version in TAIL_GAP_STRATEGY_VERSIONS:
                 coverage = row["minuteCoverage"]
                 coverage["continuousGapAccepted"] = assessment.continuous_accepted
                 coverage["continuousMissingTimes"] = [point.strftime("%H:%M") for point in gaps.continuous_points]
@@ -621,10 +631,13 @@ def confirm_tail(rows: list[dict], stocks: dict[str, StockInput], minutes: dict[
             row.update(decision="WATCH", reason="尾盘缺少明确的强势确认形态")
     selected = sorted((row for row in rows if row["decision"] == "SELECTED"),
                       key=lambda row: (TAIL_PRIORITY[row["pattern"]], *_rank_key(row)))
-    for rank, row in enumerate(selected, 1):
-        row["rank"] = rank
     remaining = sorted((row for row in rows if row["decision"] != "SELECTED"),
                        key=lambda row: (row["decision"], row["sectorQualifiedRank"] if "sectorQualifiedRank" in row else row["shortRank"], row["symbol"]))
+    for rank, row in enumerate(selected, 1):
+        if version == STRATEGY_VERSION and weak_market:
+            row.update(decision="WATCH", weakMarketRank=rank)
+        else:
+            row["rank"] = rank
     return [*selected, *remaining]
 
 

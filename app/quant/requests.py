@@ -9,6 +9,7 @@ from uuid import UUID
 from app.quant.evidence import three_year_boundary
 from app.quant.history import SHANGHAI, date_text, validate_symbol
 from app.quant.strategy import STRATEGY_CODES as STRATEGIES, ResearchStrategy
+from app.quant.tail_signals import PRE_WEAK_STRATEGY_VERSIONS
 
 KINDS = ("COLLECT", "RESEARCH", "TAIL_RESEARCH", "BACKTEST", "AI_ANALYSIS")
 STATUSES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")
@@ -23,6 +24,19 @@ AUDIT_STATUSES = ("COVERED", "EXEMPT", "GAP", "UNVERIFIED", "RISK")
 
 class ConflictError(ValueError):
     """任务申请与已有记录或归档状态冲突。"""
+
+
+def tail_repairable(job: dict) -> bool:
+    """定时批次可补覆盖缺口，也可补旧策略在弱市跳过的证据。"""
+    result = job.get("result") or {}
+    if (job.get("kind") != "TAIL_RESEARCH" or job.get("status") != "SUCCEEDED"
+            or not result.get("scheduledPublishAt")):
+        return False
+    if job.get("quality") in ("LIMITED", "UNAVAILABLE"):
+        return True
+    return (job.get("quality") == "AVAILABLE" and result.get("marketStatus") == "WEAK"
+            and result.get("strategyVersion") in PRE_WEAK_STRATEGY_VERSIONS
+            and not any(result.get(field) for field in ("repairedFromJobId", "recomputedFromJobId", "replayedFromJobId")))
 
 
 def uuid_text(value: Any) -> str:

@@ -9,7 +9,7 @@ from app.quant.fundamental_preview import FundamentalPreview
 from app.quant.history import SHANGHAI
 from app.quant.repository.fundamentals import FundamentalStore
 from app.quant.repository.mysql_store import MySQLStore
-from app.quant.requests import ConflictError, SECTIONS, STRATEGIES
+from app.quant.requests import ConflictError, SECTIONS, STRATEGIES, tail_repairable
 from app.quant.research import QuantResearch, supports_replay
 from app.quant.tail_comparison import comparison_rows
 from app.quant.tail_signals import SUPPORTED_STRATEGY_VERSIONS
@@ -45,8 +45,7 @@ class QuantJobService:
             original = prior.get("result") or {}
             if not original.get("asOf") or "recomputeJobId" in parameters and not original.get("sourceJobId"):
                 raise ConflictError("原短期研究编号或研究日缺失")
-            if "repairJobId" in parameters and (prior["quality"] not in ("LIMITED", "UNAVAILABLE")
-                                                or not original.get("scheduledPublishAt")):
+            if "repairJobId" in parameters and not tail_repairable(prior):
                 raise ConflictError("原定时发布批次没有待补采证据")
             parameters["asOf"] = original["asOf"]
             if original.get("sourceJobId"):

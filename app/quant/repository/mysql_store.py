@@ -27,7 +27,7 @@ from app.quant.history import (
 from app.quant.lease import LEASE_SECONDS, RETRY_DELAYS, LeaseLostError
 from app.quant.observability import DatabaseLog
 from app.quant.repository.connections import BusinessConnections
-from app.quant.requests import ConflictError
+from app.quant.requests import ConflictError, tail_repairable
 from app.quant.security_names import (
     ARCHIVED, CURRENT, NAME_BATCH_SIZE, NAMED_SECTIONS, SecurityKey,
     security_key, security_name, snapshot_security_names,
@@ -202,8 +202,7 @@ class MySQLStore:
             # 更新时点与成功状态在同一条数据库语句提交，重放继承原批次的公开时点。
             if not result["result"].get("replayedFromJobId"):
                 result["result"]["signalAt"] = result["updatedAt"]
-            result["result"]["repairable"] = (result["quality"] in ("LIMITED", "UNAVAILABLE")
-                                              and bool(result["result"].get("scheduledPublishAt")))
+            result["result"]["repairable"] = tail_repairable(result)
         return result
 
     def submit(self, owner: str, request_id: str, kind: str, parameters: dict, *, initial_result: dict | None = None) -> dict:
