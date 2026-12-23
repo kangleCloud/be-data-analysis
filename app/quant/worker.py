@@ -65,6 +65,7 @@ class QuantWorker:
         self.schedule_stopped = threading.Event()
         self.maintenance_lock = maintenance_lock if maintenance_lock is not None else threading.Lock()
         self._next_prune = 0.0
+        self._submitted_day: str | None = None
         self._thread = None
         self._scheduler = None
 
@@ -88,11 +89,15 @@ class QuantWorker:
 
     def schedule_once(self, now: datetime) -> None:
         """仅对共享日历已确认、已经到了采集时间的交易日入队。"""
-        if now.time() >= time(17, 30) and self.calendar.cached_day_status(now.date()) is True:
-            day = now.date().isoformat()
-            parameters = {"dataType": "DAILY", "mode": "FILL_GAPS", "assetType": "STOCK", "group": "MAIN",
-                          "endDate": day}
-            self.store.submit(SYSTEM, system_id("collect-auto", day), "COLLECT", parameters)
+        day = now.date().isoformat()
+        if now.time() < time(17, 30) or self._submitted_day == day:
+            return
+        if self.calendar.cached_day_status(now.date()) is not True:
+            return
+        parameters = {"dataType": "DAILY", "mode": "FILL_GAPS", "assetType": "STOCK", "group": "MAIN",
+                      "endDate": day}
+        self.store.submit(SYSTEM, system_id("collect-auto", day), "COLLECT", parameters)
+        self._submitted_day = day
 
     def _schedule(self) -> None:
         while not self.schedule_stopped.is_set():

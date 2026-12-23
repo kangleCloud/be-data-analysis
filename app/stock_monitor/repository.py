@@ -86,17 +86,21 @@ class MonitorStore:
         pipe = self.client.pipeline(transaction=True)
         pipe.set(f"{QUOTE_PREFIX}{symbol}", json.dumps(quote, ensure_ascii=False, allow_nan=False))
         if append_point and quote["price"] is not None:
-            keys = list(self.client.scan_iter(match=f"{SERIES_PREFIX}*"))
-            dates = {trade_date}
-            for old_key in keys:
-                day = old_key.removeprefix(SERIES_PREFIX).split(":", 1)[0]
-                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-                    dates.add(day)
-            keep = set(sorted(dates)[-2:])
-            for old_key in keys:
-                day = old_key.removeprefix(SERIES_PREFIX).split(":", 1)[0]
-                if day not in keep:
-                    pipe.delete(old_key)
+            latest = self.client.get(LAST_TRADE_DATE_KEY)
+            if latest and trade_date < latest:
+                return
+            if trade_date != latest:
+                # 首个采样点、过期曲线清理和交易日推进一起提交。
+                days = {key: key.removeprefix(SERIES_PREFIX).split(":", 1)[0]
+                        for key in self.client.scan_iter(match=f"{SERIES_PREFIX}*")}
+                dates = {day for day in days.values() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)}
+                keep = sorted(dates | {trade_date})[-2:]
+                if trade_date < keep[-1]:
+                    return
+                for old_key, day in days.items():
+                    if day not in keep:
+                        pipe.delete(old_key)
+                pipe.set(LAST_TRADE_DATE_KEY, trade_date)
             key = f"{SERIES_PREFIX}{trade_date}:{symbol}"
             raw = self.client.get(key)
             points = json.loads(raw) if raw else []
@@ -104,7 +108,6 @@ class MonitorStore:
             points.append({"time": quote["sourceTime"], "price": quote["price"]})
             points.sort(key=lambda point: point["time"])
             pipe.set(key, json.dumps(points, ensure_ascii=False, allow_nan=False))
-            pipe.set(LAST_TRADE_DATE_KEY, trade_date)
         pipe.set(MONITOR_STATE_KEY, state_id)
         pipe.publish(MONITOR_UPDATES_CHANNEL, json.dumps({
             "baseStateId": base_id, "stateId": state_id,
