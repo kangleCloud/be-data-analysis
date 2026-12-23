@@ -206,8 +206,15 @@ class QuantResearch:
         day_end = datetime.combine(date.fromisoformat(day), time.max, SHANGHAI)
         names = snapshot.security_names if snapshot.observed_at <= day_end else {}
         rows = []
+        offset = (page - 1) * size
+        total = 0
         for kind in (asset_type, "INDEX"):
             instruments = [item for item in snapshot.instruments if item.asset_type == kind]
+            if status is None:
+                # 证券和基准连续分页，未筛状态时只查询页内证据。
+                start = offset - total
+                total += len(instruments)
+                instruments = instruments[max(0, start):max(0, start + size)]
             for batch in self._waves(instruments, BACKFILL_BATCH):
                 evidence = self.store.same_day_collection_evidence([item.symbol for item in batch], day, kind)
                 priced = [item.symbol for item in batch if ("DAILY", item.symbol) in evidence]
@@ -240,17 +247,20 @@ class QuantResearch:
                         state, reason = "GAP", "缺少对应的前复权锚点"
                     else:
                         state, reason = "COVERED", None
-                    if status is None or state == status:
-                        row = _coverage(item, state, reason=reason)
-                        if daily is not None:
-                            row.update(source=daily.source, sourceFunction=daily.source_function)
-                            if daily.body.get("amountSource") is not None:
-                                row["amountSource"] = daily.body["amountSource"]
-                        rows.append(row)
-        offset = (page - 1) * size
-        entries = rows[offset:offset + size]
-        self.store.name_market_rows(entries, names, asset_type)
-        return {**result, "list": entries, "total": len(rows)}
+                    if status is not None:
+                        if state != status:
+                            continue
+                        total += 1
+                        if not offset < total <= offset + size:
+                            continue
+                    row = _coverage(item, state, reason=reason)
+                    if daily is not None:
+                        row.update(source=daily.source, sourceFunction=daily.source_function)
+                        if daily.body.get("amountSource") is not None:
+                            row["amountSource"] = daily.body["amountSource"]
+                    rows.append(row)
+        self.store.name_market_rows(rows, names, asset_type)
+        return {**result, "list": rows, "total": total}
 
     def _collection_scope(self, job, asset_type, group, day):
         params = job["parameters"]
